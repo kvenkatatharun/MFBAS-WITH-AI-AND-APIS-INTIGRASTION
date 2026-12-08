@@ -1,0 +1,39 @@
+import { useEffect, useRef } from 'react';
+import { Navigate } from 'react-router-dom';
+import { Shield } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
+
+/**
+ * Protected Route Guard for /auth/dashboard
+ * Verifies valid backend session via AuthContext (GET /api/auth/me).
+ */
+export default function ProtectedRoute({ children }) {
+  const { isAuthenticated, loading } = useAuth();
+  const { showToast } = useToast();
+  const notifiedRef = useRef(false);
+
+  useEffect(() => {
+    if (!loading && !isAuthenticated && !notifiedRef.current) {
+      notifiedRef.current = true;
+      showToast('Login and pass MFBAS verification to unlock', 'info');
+    }
+  }, [isAuthenticated, loading, showToast]);
+
+  if (loading) {
+    return (
+      <div className="glass glass-strong flex items-center justify-center gap-3 p-8 text-sm text-[#F5F3FA]">
+        <Shield className="h-4 w-4 animate-pulse text-[#B9A7E8]" aria-hidden="true" />
+        <span className="font-heading text-xs tracking-[0.12em] uppercase">
+          Verifying MFBAS session...
+        </span>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return <Navigate to="/auth/login" replace />;
+  }
+
+  return children;
+}

@@ -1,0 +1,189 @@
+@import 'tailwindcss';
+
+/* ==========================================================================
+   Self-Hosted Fonts (WOFF2 in /public/fonts with font-display: swap)
+   ========================================================================== */
+
+@font-face {
+  font-family: 'Sora';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('/fonts/sora-600.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Sora';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('/fonts/sora-700.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('/fonts/inter-400.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('/fonts/inter-600.woff2') format('woff2');
+}
+
+/* ==========================================================================
+   Global Base Layout, Accessibility & Compositor Rules
+   ========================================================================== */
+
+@layer base {
+  html {
+    background-color: #07050d;
+    color: #f5f3fa;
+    font-family: var(--font-body);
+    font-size: 16px;
+    line-height: 1.6;
+    overflow-x: clip;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: #07050d;
+    color: #f5f3fa;
+    font-family: var(--font-body);
+    overflow-x: clip;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-heading {
+    font-family: var(--font-heading);
+    letter-spacing: -0.02em;
+    color: #f5f3fa;
+  }
+
+  button,
+  a,
+  [role='button'] {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button:active {
+    transform: scale(0.97);
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  :focus-visible {
+    outline: 2px solid #b9a7e8;
+    outline-offset: 3px;
+  }
+}
+
+/* Hide system cursor only when desktop custom cursor is enabled */
+body.custom-cursor-enabled,
+body.custom-cursor-enabled a,
+body.custom-cursor-enabled button,
+body.custom-cursor-enabled [role='button'] {
+  cursor: none !important;
+}
+
+/* Lenis smooth scrolling overrides */
+html.lenis,
+html.lenis body {
+  height: auto;
+}
+
+.lenis.lenis-smooth {
+  scroll-behavior: auto !important;
+}
+
+.lenis.lenis-smooth [data-lenis-prevent] {
+  overscroll-behavior: contain;
+}
+
+/* 3D Perspective Stage */
+.perspective-stage {
+  perspective: 1100px;
+  transform-style: preserve-3d;
+}
+
+/* Hero MFBAS Letters: static gradient + GPU-only landing pulse (no animated filter) */
+.hero-letter-glow {
+  background: linear-gradient(180deg, #ffffff 10%, #e5dcfb 62%, #b9a7e8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  text-shadow: 0 10px 30px rgba(107, 79, 187, 0.42);
+}
+
+@keyframes letterLandPulse {
+  0% {
+    opacity: 0.9;
+    transform: scale(1.04);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.hero-letter-landed {
+  animation: letterLandPulse 700ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.section-shell {
+  position: relative;
+  min-height: 100svh;
+  padding: clamp(4.8rem, 7.5vw, 7rem) clamp(1rem, 4vw, 2.5rem);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  z-index: 2;
+}
+
+.section-container {
+  width: 100%;
+  max-width: 1240px;
+  margin-inline: auto;
+}
+
+.skip-link {
+  position: fixed;
+  top: -120px;
+  left: 1rem;
+  z-index: 100;
+  padding: 0.65rem 1.15rem;
+  transition: top 180ms ease;
+}
+
+.skip-link:focus {
+  top: 1rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-letter-landed {
+    animation: none !important;
+  }
+}

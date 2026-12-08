@@ -1,0 +1,249 @@
+/* ==========================================================================
+   MFBAS High-Performance Glassmorphism Layer
+   Budget Rules:
+   - backdrop-filter ONLY on large .glass containers (<=12px desktop, <=6px mobile, NO saturate)
+   - Small keys, chips, tooltips, badges use gradient + 1px border + inset highlight (NO backdrop-filter)
+   - Never animate blur, box-shadow, or filter; pre-render glow and animate opacity only
+   - contain: layout paint style on every glass card
+   ========================================================================== */
+
+:root {
+  --color-black: #07050d;
+  --color-deep-purple: #2a1b4e;
+  --color-royal-purple: #6b4fbb;
+  --color-soft-lavender: #b9a7e8;
+  --color-white: #f5f3fa;
+
+  --font-heading: 'Sora', system-ui, -apple-system, sans-serif;
+  --font-body: 'Inter', system-ui, -apple-system, sans-serif;
+
+  /* Dynamic blur radius controlled by quality.js (--glass-blur) */
+  --glass-blur: 12px;
+  --glass-radius: 20px;
+}
+
+/* ==========================================================================
+   Large Glass Container (.glass) — Max 6 visible at once
+   ========================================================================== */
+
+.glass {
+  position: relative;
+  contain: layout paint style;
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.1),
+    rgba(255, 255, 255, 0.03)
+  );
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--glass-radius);
+  /* Static layered shadow + top-left inner edge highlight (never animated) */
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.25),
+    0 14px 36px rgba(7, 5, 13, 0.62),
+    0 0 24px rgba(107, 79, 187, 0.28);
+  transition:
+    opacity 280ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 240ms ease;
+  transform-style: preserve-3d;
+}
+
+/* Pre-rendered cursor spotlight (visible only when hovered/focused) */
+.glass::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+  background: radial-gradient(
+    260px circle at var(--mx, 50%) var(--my, 50%),
+    rgba(185, 167, 232, 0.2),
+    rgba(107, 79, 187, 0.06) 46%,
+    transparent 74%
+  );
+  opacity: 0;
+  transition: opacity 240ms ease;
+}
+
+/* Pre-rendered soft purple glow & bright specular edge (animates opacity ONLY) */
+.glass::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 1;
+  border: 1px solid rgba(185, 167, 232, 0.34);
+  box-shadow:
+    inset 0 0 24px rgba(107, 79, 187, 0.22),
+    0 0 22px rgba(107, 79, 187, 0.28);
+  opacity: 0.18;
+  transition: opacity 260ms ease;
+}
+
+.glass > * {
+  position: relative;
+  z-index: 2;
+}
+
+/* Glow & spotlight activate ONLY on hovered/focused card or active section */
+[data-active-section='true'] .glass::after {
+  animation: glassGlowOpacity 4s ease-in-out infinite;
+}
+
+.glass:hover,
+.glass.is-glass-focused {
+  border-color: rgba(245, 243, 250, 0.26);
+}
+
+.glass:hover::before,
+.glass.is-glass-focused::before {
+  opacity: 1;
+}
+
+.glass:hover::after,
+.glass.is-glass-focused::after {
+  opacity: 0.92;
+  animation: none;
+}
+
+/* Neighbouring windows dim opacity ONLY (no blur/filter) */
+body.glass-focus-active
+  [data-glass='window']:not(.is-glass-focused):not(.is-glass-ancestor):not(
+    .is-glass-descendant
+  ) {
+  opacity: 0.76;
+}
+
+.glass-strong {
+  background: linear-gradient(
+    145deg,
+    rgba(42, 27, 78, 0.68),
+    rgba(14, 9, 26, 0.82) 60%,
+    rgba(107, 79, 187, 0.2) 100%
+  );
+  border-color: rgba(185, 167, 232, 0.22);
+}
+
+/* ==========================================================================
+   Lightweight Surface Variants (NO backdrop-filter, NO always-on animations)
+   Used on keys, chips, tooltips, badges, small buttons, and nested tiles
+   ========================================================================== */
+
+.glass-tile {
+  position: relative;
+  contain: layout paint style;
+  border-radius: 16px;
+  background: linear-gradient(
+    140deg,
+    rgba(255, 255, 255, 0.085),
+    rgba(42, 27, 78, 0.36)
+  );
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 1px 1px 0 rgba(255, 255, 255, 0.18);
+  transition: border-color 180ms ease, opacity 180ms ease;
+}
+
+.glass-pill {
+  position: relative;
+  border-radius: 9999px;
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.12),
+    rgba(42, 27, 78, 0.42)
+  );
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.22),
+    0 4px 12px rgba(7, 5, 13, 0.4);
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 90ms ease-out, border-color 160ms ease, background 160ms ease;
+}
+
+/* Only fixed CTA or explicit blur-allowed large pills opt into blur */
+.glass-pill-blur {
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+}
+
+.glass-pill:active {
+  transform: scale(0.97);
+}
+
+.glass-key {
+  position: relative;
+  contain: layout paint style;
+  border-radius: 10px;
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.13),
+    rgba(42, 27, 78, 0.46)
+  );
+  border: 1px solid rgba(245, 243, 250, 0.18);
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.25),
+    0 4px 0 rgba(16, 10, 32, 0.9),
+    0 6px 12px rgba(7, 5, 13, 0.55);
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    transform 80ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 120ms ease,
+    background 120ms ease;
+}
+
+.glass-key.is-key-active,
+.glass-key:active {
+  transform: translateY(3px) scale(0.97);
+  background: linear-gradient(
+    155deg,
+    rgba(185, 167, 232, 0.34),
+    rgba(107, 79, 187, 0.48)
+  );
+  border-color: rgba(245, 243, 250, 0.52);
+}
+
+/* ==========================================================================
+   GPU-Only Opacity Keyframes & Mobile/Motion Fallbacks
+   ========================================================================== */
+
+@keyframes glassGlowOpacity {
+  0%,
+  100% {
+    opacity: 0.22;
+  }
+  50% {
+    opacity: 0.62;
+  }
+}
+
+@media (max-width: 767px) {
+  :root {
+    --glass-blur: 6px;
+  }
+
+  [data-active-section='true'] .glass::after {
+    animation: none;
+    opacity: 0.34;
+  }
+}
+
+@media (hover: none) {
+  .glass::before {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glass,
+  .glass::before,
+  .glass::after,
+  .glass-pill,
+  .glass-key {
+    animation: none !important;
+    transition: none !important;
+  }
+}
