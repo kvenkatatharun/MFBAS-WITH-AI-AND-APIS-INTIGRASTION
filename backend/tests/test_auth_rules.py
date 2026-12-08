@@ -1,22 +1,25 @@
-"""Unit tests for tier boundaries and Flask login decision order & lockout."""
+"""Unit tests for tier boundaries, server WPM recomputation, STRICT_TIER_MATCH, and lockout."""
 import random
 
-from config import Config, assign_tier_for_wpm
+from config import Config, assign_tier_for_wpm, is_wpm_in_tier
 from routes import auth as auth_routes
 from services.crypto import encode_pg_bytea, encrypt_template
-from services.keystroke import build_template
+from services.keystroke import build_template, recompute_wpm_from_events
 
 
-def _sample(phrase: str, base_dwell=92.0, base_flight=120.0, seed=11):
+def _sample_for_wpm(phrase: str, target_wpm: float, seed: int = 11):
     rng = random.Random(seed)
-    return [
-        {
-            "key": ch,
-            "dwell": round(base_dwell + rng.uniform(-12, 12), 2),
-            "flight": 0.0 if i == 0 else round(base_flight + rng.uniform(-14, 14), 2),
-        }
-        for i, ch in enumerate(phrase)
-    ]
+    target_total_ms = (len(phrase) / 5.0) / (target_wpm / 60000.0)
+    per_char_ms = target_total_ms / len(phrase)
+    events = []
+    t_cursor = 0.0
+    for i, ch in enumerate(phrase):
+        dwell = round(max(22.0, min(200.0, per_char_ms * 0.44 + rng.uniform(-9, 9))), 2)
+        flight = 0.0 if i == 0 else round(max(12.0, per_char_ms * 0.56 + rng.uniform(-11, 11)), 2)
+        if i > 0:
+            t_cursor += events[-1]["dwell"] + flight
+        events.append({"key": ch, "code": f"Code_{i}", "dwell": dwell, "flight": flight, "t": round(t_cursor, 2)})
+    return events
 
 
 class _FakeQuery:
@@ -76,6 +79,8 @@ def test_tier_boundaries_inclusive_lower_bound():
     assert assign_tier_for_wpm(90) == "Guardian"
     assert assign_tier_for_wpm(94) == "Guardian"
     assert assign_tier_for_wpm(95) == "Phantom"
+    assert is_wpm_in_tier(84.0, "Sentinel") is True
+    assert is_wpm_in_tier(96.0, "Sentinel") is False
 
 
 def test_challenge_single_use_anti_replay(app_client):
@@ -86,9 +91,10 @@ def test_challenge_single_use_anti_replay(app_client):
     assert auth_routes.consume_challenge_nonce(nonce) is False
 
 
-def test_login_decision_order_and_tier_lock(app_client, monkeypatch):
-    enrolled = _sample(Config.ENROLLMENT_PHRASE, base_dwell=92, base_flight=120, seed=1)
-    tpl = build_template(enrolled, wpm=82.0)
+def test_login_decision_order_strict_tier_and_lockout(app_client, monkeypatch):
+    enrolled = _sample_for_wpm(Config.ENROLLMENT_PHRASE, target_wpm=84.0, seed=1)
+    enrolled_wpm = recompute_wpm_from_events(enrolled, len(Config.ENROLLMENT_PHRASE))
+    tpl = build_template(enrolled, wpm=enrolled_wpm)
     nonce_b, cipher_b = encrypt_template(tpl, Config.KEYSTROKE_ENC_KEY)
 
     store = {
@@ -110,7 +116,7 @@ def test_login_decision_order_and_tier_lock(app_client, monkeypatch):
                 "user_id": "user-123",
                 "nonce": encode_pg_bytea(nonce_b),
                 "ciphertext": encode_pg_bytea(cipher_b),
-                "enrolled_wpm": 82.0,
+                "enrolled_wpm": enrolled_wpm,
             }
         ],
         "login_attempts": [],
@@ -129,7 +135,7 @@ def test_login_decision_order_and_tier_lock(app_client, monkeypatch):
             "identifier": "alice",
             "password": "WrongPassword1",
             "phrase": Config.ENROLLMENT_PHRASE,
-            "wpm": 85,
+            "wpm": 99,
             "events": enrolled,
             "challengeNonce": next_nonce(),
         },
@@ -137,7 +143,6 @@ def test_login_decision_order_and_tier_lock(app_client, monkeypatch):
     assert r1.status_code == 401
     assert r1.get_json()["code"] == "INVALID_CREDENTIALS"
 
-    # Enable valid password for subsequent checks
     monkeypatch.setattr(auth_routes, "verify_user_password", lambda _e, _p: True)
 
     # 2. Phrase not exact -> 422 PHRASE_MISMATCH
@@ -147,7 +152,6 @@ def test_login_decision_order_and_tier_lock(app_client, monkeypatch):
             "identifier": "alice",
             "password": "ValidPassword1",
             "phrase": "wrong phrase",
-            "wpm": 85,
             "events": enrolled,
             "challengeNonce": next_nonce(),
         },
@@ -155,15 +159,16 @@ def test_login_decision_order_and_tier_lock(app_client, monkeypatch):
     assert r2.status_code == 422
     assert r2.get_json()["code"] == "PHRASE_MISMATCH"
 
-    # 3. Speed < 65 -> 403 TOO_SLOW
+    # 3. Server-recomputed speed < 65 (spoofed client wpm=95 is ignored!) -> 403 TOO_SLOW
+    slow_events = _sample_for_wpm(Config.ENROLLMENT_PHRASE, target_wpm=55.0, seed=5)
     r3 = app_client.post(
         "/api/auth/login",
         json={
             "identifier": "alice",
             "password": "ValidPassword1",
             "phrase": Config.ENROLLMENT_PHRASE,
-            "wpm": 58,
-            "events": enrolled,
+            "wpm": 95,
+            "events": slow_events,
             "challengeNonce": next_nonce(),
         },
     )
@@ -171,29 +176,28 @@ def test_login_decision_order_and_tier_lock(app_client, monkeypatch):
     assert r3.get_json()["code"] == "TOO_SLOW"
 
     # 4. Speed 65..74 -> 403 BELOW_MFBAS
+    mid_events = _sample_for_wpm(Config.ENROLLMENT_PHRASE, target_wpm=70.0, seed=6)
     r4 = app_client.post(
         "/api/auth/login",
         json={
             "identifier": "alice",
             "password": "ValidPassword1",
             "phrase": Config.ENROLLMENT_PHRASE,
-            "wpm": 70,
-            "events": enrolled,
+            "events": mid_events,
             "challengeNonce": next_nonce(),
         },
     )
     assert r4.status_code == 403
     assert r4.get_json()["code"] == "BELOW_MFBAS"
 
-    # 5. Pattern mismatch -> 403 PATTERN_MISMATCH
-    impostor = _sample(Config.ENROLLMENT_PHRASE, base_dwell=210, base_flight=300, seed=55)
+    # 5. Pattern mismatch (98 WPM impostor rhythm vs 84 WPM template) -> 403 PATTERN_MISMATCH
+    impostor = _sample_for_wpm(Config.ENROLLMENT_PHRASE, target_wpm=130.0, seed=55)
     r5 = app_client.post(
         "/api/auth/login",
         json={
             "identifier": "alice",
             "password": "ValidPassword1",
             "phrase": Config.ENROLLMENT_PHRASE,
-            "wpm": 96,
             "events": impostor,
             "challengeNonce": next_nonce(),
         },
@@ -208,7 +212,6 @@ def test_login_decision_order_and_tier_lock(app_client, monkeypatch):
             "identifier": "alice",
             "password": "ValidPassword1",
             "phrase": Config.ENROLLMENT_PHRASE,
-            "wpm": 96,
             "events": enrolled,
             "challengeNonce": next_nonce(),
         },
@@ -216,16 +219,32 @@ def test_login_decision_order_and_tier_lock(app_client, monkeypatch):
     assert r_locked.status_code == 429
     assert r_locked.get_json()["code"] == "ACCOUNT_LOCKED"
 
-    # Clear attempts and verify successful login preserves locked tier ('Sentinel') even at 99 WPM
+    # Clear attempts; test STRICT_TIER_MATCH=True rejects 97 WPM for Sentinel user
     store["login_attempts"].clear()
-    good_attempt = _sample(Config.ENROLLMENT_PHRASE, base_dwell=95, base_flight=123, seed=7)
+    fast_97 = _sample_for_wpm(Config.ENROLLMENT_PHRASE, target_wpm=97.0, seed=9)
+    monkeypatch.setattr(Config, "STRICT_TIER_MATCH", True)
+    r_strict = app_client.post(
+        "/api/auth/login",
+        json={
+            "identifier": "alice",
+            "password": "ValidPassword1",
+            "phrase": Config.ENROLLMENT_PHRASE,
+            "events": fast_97,
+            "challengeNonce": next_nonce(),
+        },
+    )
+    assert r_strict.status_code == 403
+    assert r_strict.get_json()["code"] == "TIER_SPEED_MISMATCH"
+
+    # With STRICT_TIER_MATCH=False and matching Sentinel cadence -> 200 & tier stays locked
+    monkeypatch.setattr(Config, "STRICT_TIER_MATCH", False)
+    good_attempt = _sample_for_wpm(Config.ENROLLMENT_PHRASE, target_wpm=84.5, seed=7)
     r_ok = app_client.post(
         "/api/auth/login",
         json={
             "identifier": "alice",
             "password": "ValidPassword1",
             "phrase": Config.ENROLLMENT_PHRASE,
-            "wpm": 99,
             "events": good_attempt,
             "challengeNonce": next_nonce(),
         },

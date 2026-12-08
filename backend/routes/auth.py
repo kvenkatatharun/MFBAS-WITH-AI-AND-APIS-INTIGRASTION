@@ -1,6 +1,8 @@
 """
 Authentication, Challenge Anti-Replay, Login Lockout & Password Reset Routes
-All responses follow a consistent JSON shape and never leak secrets or raw keystrokes.
+- Recomputes WPM strictly server-side from raw events (never trusts frontend WPM)
+- Enforces STRICT_TIER_MATCH flag when enabled in config.py
+- Full rollback on registration failure (deletes profile row + Supabase Auth user)
 """
 import re
 import secrets
@@ -12,20 +14,25 @@ from typing import Literal
 from flask import Blueprint, current_app, g, jsonify, make_response, request
 from pydantic import BaseModel, Field, ValidationError
 
-from config import Config, assign_tier_for_wpm
+from config import Config, assign_tier_for_wpm, is_wpm_in_tier
 from extensions import limiter
 from middleware.auth_required import auth_required, issue_session_tokens
 from services.crypto import (
     create_signed_challenge,
     decode_pg_bytea,
+    decrypt_template,
     encode_pg_bytea,
     encrypt_template,
-    decrypt_template,
     hash_token,
     validate_password_strength,
     verify_signed_challenge,
 )
-from services.keystroke import match_template, build_template, validate_raw_events
+from services.keystroke import (
+    build_template,
+    match_template,
+    recompute_wpm_from_events,
+    validate_raw_events,
+)
 from services.mailer import send_password_reset_email
 from services.supabase_client import get_admin_client, verify_user_password
 
@@ -34,7 +41,6 @@ auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,24}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
-# Thread-safe in-memory consumed challenge cache (prevents replay attacks)
 _CHALLENGE_LOCK = threading.Lock()
 _CONSUMED_CHALLENGES: dict[str, int] = {}
 
@@ -47,7 +53,6 @@ def consume_challenge_nonce(token: str) -> bool:
 
     now = int(time.time())
     with _CHALLENGE_LOCK:
-        # Prune expired entries opportunistically
         expired = [k for k, exp in _CONSUMED_CHALLENGES.items() if exp < now]
         for k in expired:
             del _CONSUMED_CHALLENGES[k]
@@ -104,7 +109,7 @@ def _record_attempt(admin, user_id: str | None, ip: str, success: bool, reason: 
             }
         ).execute()
     except Exception:
-        current_app.logger.warning("login_attempt_insert_failed", extra={"reason": reason})
+        current_app.logger.warning("login_attempt_insert_failed")
 
 
 def _is_locked_out(admin, user_id: str | None, ip: str) -> bool:
@@ -144,8 +149,10 @@ def _is_locked_out(admin, user_id: str | None, ip: str) -> bool:
 
 class KeyEventSchema(BaseModel):
     key: str = Field(..., min_length=1, max_length=2)
+    code: str | None = Field(None, max_length=32)
     dwell: float = Field(..., ge=0, le=5000)
     flight: float = Field(0, ge=0, le=10000)
+    t: float | None = Field(None, ge=0, le=300000)
 
 
 class RegisterSchema(BaseModel):
@@ -154,7 +161,7 @@ class RegisterSchema(BaseModel):
     email: str = Field(..., min_length=5, max_length=120)
     password: str = Field(..., min_length=8, max_length=128)
     phrase: str = Field(..., min_length=1, max_length=120)
-    wpm: float = Field(..., ge=0, le=350)
+    wpm: float | None = Field(None, ge=0, le=350)
     events: list[KeyEventSchema]
     challengeNonce: str = Field(..., min_length=10, max_length=256)
 
@@ -163,7 +170,7 @@ class LoginSchema(BaseModel):
     identifier: str = Field(..., min_length=2, max_length=120)
     password: str = Field(..., min_length=1, max_length=128)
     phrase: str = Field(..., min_length=1, max_length=120)
-    wpm: float = Field(..., ge=0, le=350)
+    wpm: float | None = Field(None, ge=0, le=350)
     events: list[KeyEventSchema]
     challengeNonce: str = Field(..., min_length=10, max_length=256)
 
@@ -189,7 +196,7 @@ def get_challenge():
 
 
 @auth_bp.post("/register")
-@limiter.limit("10 per hour")
+@limiter.limit("30 per hour")
 def register():
     body = request.get_json(silent=True) or {}
     try:
@@ -215,25 +222,37 @@ def register():
         return _error(400, "INVALID_CHALLENGE", "Typing challenge expired or already used. Please retry.")
 
     if data.phrase != Config.ENROLLMENT_PHRASE:
-        return _error(422, "PHRASE_MISMATCH", "Phrase not exact, try again")
-
-    if data.wpm < Config.MIN_ELIGIBLE_WPM:
-        return _error(403, "TOO_SLOW", f"Speed too low: minimum {Config.MIN_ELIGIBLE_WPM} WPM required")
+        return _error(422, "PHRASE_MISMATCH", "Phrase not exact")
 
     raw_events = [e.model_dump() for e in data.events]
-    ok_events, reason = validate_raw_events(raw_events, Config.ENROLLMENT_PHRASE)
+    ok_events, reason = validate_raw_events(
+        raw_events, Config.ENROLLMENT_PHRASE, Config.MIN_PHRASE_TOTAL_MS
+    )
     if not ok_events:
         return _error(422, "INVALID_KEYSTROKES", reason)
 
+    # Server recomputes authoritative WPM strictly from raw events (ignores client wpm)
+    server_wpm = recompute_wpm_from_events(raw_events, len(Config.ENROLLMENT_PHRASE))
+    if server_wpm < Config.MIN_ELIGIBLE_WPM:
+        return _error(403, "TOO_SLOW", f"Speed too low: minimum {Config.MIN_ELIGIBLE_WPM} WPM")
+
     admin = get_admin_client()
 
-    # Check uniqueness before creating auth user
-    existing_u = admin.table("profiles").select("id").eq("username", username).limit(1).execute()
-    existing_e = admin.table("profiles").select("id").eq("email", email).limit(1).execute()
+    try:
+        existing_u = admin.table("profiles").select("id").eq("username", username).limit(1).execute()
+        existing_e = admin.table("profiles").select("id").eq("email", email).limit(1).execute()
+    except Exception as exc:
+        if "PGRST205" in str(exc) or "Could not find the table" in str(exc):
+            return _error(
+                503,
+                "SCHEMA_NOT_READY",
+                "Supabase tables are missing. Run backend/supabase_migration.sql in your Supabase SQL Editor first.",
+            )
+        return _error(500, "DATABASE_ERROR", "Unable to query user profiles.")
+
     if (existing_u.data or []) or (existing_e.data or []):
         return _error(409, "ACCOUNT_EXISTS", "Username or email is already registered.")
 
-    # Create Supabase Auth user (bcrypt handled by Supabase Auth)
     try:
         created = admin.auth.admin.create_user(
             {
@@ -244,11 +263,15 @@ def register():
             }
         )
         user_id = created.user.id
-    except Exception:
-        return _error(409, "ACCOUNT_EXISTS", "Unable to register this account.")
+    except Exception as exc:
+        current_app.logger.warning(f"supabase_create_user_failed: {type(exc).__name__}")
+        err_msg = str(exc).lower()
+        if "already" in err_msg or "registered" in err_msg or "exists" in err_msg:
+            return _error(409, "ACCOUNT_EXISTS", "Unable to register this account.")
+        return _error(502, "AUTH_PROVIDER_ERROR", "Supabase Auth could not create user account.")
 
-    tier_name = assign_tier_for_wpm(data.wpm)
-    template = build_template(raw_events, data.wpm)
+    tier_name = assign_tier_for_wpm(server_wpm)
+    template = build_template(raw_events, server_wpm)
     nonce_bytes, cipher_bytes = encrypt_template(template, Config.KEYSTROKE_ENC_KEY)
 
     try:
@@ -268,26 +291,37 @@ def register():
                 "user_id": user_id,
                 "nonce": encode_pg_bytea(nonce_bytes),
                 "ciphertext": encode_pg_bytea(cipher_bytes),
-                "enrolled_wpm": round(data.wpm, 2),
+                "enrolled_wpm": round(server_wpm, 2),
             }
         ).execute()
-    except Exception:
-        # Roll back Supabase Auth user on DB failure
+    except Exception as exc:
+        # Full atomic rollback: clean profile row and Supabase Auth user
+        current_app.logger.error(f"profile_template_insert_failed: {type(exc).__name__}")
+        try:
+            admin.table("profiles").delete().eq("id", user_id).execute()
+        except Exception:
+            pass
         try:
             admin.auth.admin.delete_user(user_id)
         except Exception:
             pass
+        if "PGRST205" in str(exc) or "Could not find the table" in str(exc):
+            return _error(
+                503,
+                "SCHEMA_NOT_READY",
+                "Supabase tables are missing. Run backend/supabase_migration.sql in your Supabase SQL Editor first.",
+            )
         return _error(500, "REGISTRATION_FAILED", "Failed to save biometric profile.")
 
-    current_app.logger.info("user_registered", extra={"role": data.role, "tier": tier_name})
+    current_app.logger.info("user_registered")
 
     return (
         jsonify(
             {
                 "message": f"Profile created. Tier: {tier_name}",
                 "tier": tier_name,
-                "wpm": round(data.wpm, 1),
-                "requiresFasterLogin": data.wpm < Config.MIN_MFBAS_WPM,
+                "wpm": round(server_wpm, 1),
+                "requiresFasterLogin": server_wpm < Config.MIN_MFBAS_WPM,
             }
         ),
         201,
@@ -310,19 +344,26 @@ def login():
     ip = _client_ip()
     identifier = data.identifier.strip()
 
-    # Lookup profile by email or username
-    query = admin.table("profiles").select(
-        "id,username,email,role,tier,tier_locked,session_version,last_login_at,created_at"
-    )
-    if "@" in identifier:
-        res = query.eq("email", identifier.lower()).limit(1).execute()
-    else:
-        res = query.eq("username", identifier).limit(1).execute()
+    try:
+        query = admin.table("profiles").select(
+            "id,username,email,role,tier,tier_locked,session_version,last_login_at,created_at"
+        )
+        if "@" in identifier:
+            res = query.eq("email", identifier.lower()).limit(1).execute()
+        else:
+            res = query.eq("username", identifier).limit(1).execute()
+    except Exception as exc:
+        if "PGRST205" in str(exc) or "Could not find the table" in str(exc):
+            return _error(
+                503,
+                "SCHEMA_NOT_READY",
+                "Supabase tables are missing. Run backend/supabase_migration.sql in your Supabase SQL Editor first.",
+            )
+        return _error(500, "DATABASE_ERROR", "Unable to query user profiles.")
 
     profile = (res.data or [None])[0]
     user_id = profile["id"] if profile else None
 
-    # Rate/lockout check (5 failures in 15 minutes per IP or account)
     if _is_locked_out(admin, user_id, ip):
         return _error(
             429,
@@ -338,10 +379,21 @@ def login():
     # 2. Phrase exact check
     if data.phrase != Config.ENROLLMENT_PHRASE:
         _record_attempt(admin, user_id, ip, False, "PHRASE_MISMATCH")
-        return _error(422, "PHRASE_MISMATCH", "Phrase not exact, try again")
+        return _error(422, "PHRASE_MISMATCH", "Phrase not exact")
+
+    # Validate raw events & recompute WPM strictly on the server
+    raw_events = [e.model_dump() for e in data.events]
+    ok_events, reason = validate_raw_events(
+        raw_events, Config.ENROLLMENT_PHRASE, Config.MIN_PHRASE_TOTAL_MS
+    )
+    if not ok_events:
+        _record_attempt(admin, user_id, ip, False, "INVALID_KEYSTROKES")
+        return _error(422, "INVALID_KEYSTROKES", reason)
+
+    server_wpm = recompute_wpm_from_events(raw_events, len(Config.ENROLLMENT_PHRASE))
 
     # 3. Minimum eligible WPM check (< 65)
-    if data.wpm < Config.MIN_ELIGIBLE_WPM:
+    if server_wpm < Config.MIN_ELIGIBLE_WPM:
         _record_attempt(admin, user_id, ip, False, "TOO_SLOW")
         return _error(
             403,
@@ -350,7 +402,7 @@ def login():
         )
 
     # 4. Minimum MFBAS verification WPM check (65..74)
-    if data.wpm < Config.MIN_MFBAS_WPM:
+    if server_wpm < Config.MIN_MFBAS_WPM:
         _record_attempt(admin, user_id, ip, False, "BELOW_MFBAS")
         return _error(
             403,
@@ -358,20 +410,32 @@ def login():
             "Speed is below 75. MFBAS verification failed.",
         )
 
-    # 5. Rhythm template z-score match
-    raw_events = [e.model_dump() for e in data.events]
-    ok_events, reason = validate_raw_events(raw_events, Config.ENROLLMENT_PHRASE)
-    if not ok_events:
-        _record_attempt(admin, user_id, ip, False, "INVALID_KEYSTROKES")
-        return _error(422, "INVALID_KEYSTROKES", reason)
+    # 5. Optional strict tier range enforcement (controlled by Config.STRICT_TIER_MATCH)
+    if Config.STRICT_TIER_MATCH and not is_wpm_in_tier(server_wpm, profile["tier"]):
+        _record_attempt(admin, user_id, ip, False, "TIER_SPEED_MISMATCH")
+        return _error(
+            403,
+            "TIER_SPEED_MISMATCH",
+            f"Typing speed ({round(server_wpm, 1)} WPM) is outside your locked {profile['tier']} tier range.",
+        )
 
-    tpl_res = (
-        admin.table("keystroke_templates")
-        .select("nonce,ciphertext")
-        .eq("user_id", user_id)
-        .limit(1)
-        .execute()
-    )
+    # 6. Decrypt stored template & compute z-score rhythm match
+    try:
+        tpl_res = (
+            admin.table("keystroke_templates")
+            .select("nonce,ciphertext")
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+    except Exception as exc:
+        if "PGRST205" in str(exc) or "Could not find the table" in str(exc):
+            return _error(
+                503,
+                "SCHEMA_NOT_READY",
+                "Supabase tables are missing. Run backend/supabase_migration.sql in your Supabase SQL Editor first.",
+            )
+        return _error(500, "DATABASE_ERROR", "Unable to retrieve keystroke template.")
     tpl_row = (tpl_res.data or [None])[0]
     if not tpl_row:
         return _error(403, "PATTERN_MISMATCH", "No enrolled keystroke template found.")
@@ -390,7 +454,7 @@ def login():
         _record_attempt(admin, user_id, ip, False, f"PATTERN_MISMATCH ({score}%)")
         return _error(403, "PATTERN_MISMATCH", "Typing rhythm did not match your profile.")
 
-    # 6. All checks passed -> record login & issue httpOnly session cookie (keep tier locked!)
+    # 7. All checks passed -> record success, issue session cookie, keep tier locked
     _record_attempt(admin, user_id, ip, True, f"VERIFIED ({score}%)")
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
@@ -406,6 +470,7 @@ def login():
             {
                 "message": "MFBAS verification passed.",
                 "matchScore": score,
+                "wpm": round(server_wpm, 1),
                 "csrfToken": csrf_token,
                 "user": {
                     "id": profile["id"],
@@ -498,7 +563,6 @@ def forgot_password():
             reset_url = f"{Config.FRONTEND_URL}/reset-password?token={raw_token}"
             send_password_reset_email(profile["email"], reset_url)
     except Exception:
-        # Never expose email presence or SMTP details to the client
         current_app.logger.warning("forgot_password_delivery_issue")
 
     return jsonify({"message": generic_msg}), 200
@@ -540,7 +604,6 @@ def reset_password():
 
     user_id = row["user_id"]
 
-    # Update password via Supabase Auth Admin API
     try:
         admin.auth.admin.update_user_by_id(user_id, {"password": data.password})
     except Exception:
@@ -549,7 +612,6 @@ def reset_password():
     now_iso = datetime.now(timezone.utc).isoformat()
     admin.table("password_resets").update({"used_at": now_iso}).eq("id", row["id"]).execute()
 
-    # Invalidate any active sessions
     prof_res = admin.table("profiles").select("session_version").eq("id", user_id).limit(1).execute()
     prof = (prof_res.data or [None])[0]
     if prof:

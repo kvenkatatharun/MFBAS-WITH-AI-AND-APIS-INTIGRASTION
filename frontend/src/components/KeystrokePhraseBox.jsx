@@ -1,10 +1,10 @@
-import { memo } from 'react';
-import { Keyboard, RotateCcw } from 'lucide-react';
+import { memo, useState } from 'react';
+import { Bug, Keyboard, RotateCcw } from 'lucide-react';
 import { ENROLLMENT_PHRASE, TIERS } from '../config/rules';
 
 /**
  * Reusable Biometric Phrase Typing Panel (Register, Login, Dashboard Keystroke Reset)
- * Updates character highlights, live WPM bar, and tier pills via refs (zero keystroke re-renders).
+ * Updates character highlights, live WPM bar, live tier badge, and dev debug inspector via refs.
  */
 const KeystrokePhraseBox = memo(function KeystrokePhraseBox({
   idPrefix = 'keystroke',
@@ -13,6 +13,7 @@ const KeystrokePhraseBox = memo(function KeystrokePhraseBox({
   disabled = false,
 }) {
   const { refs, handlers, resetKeystrokes } = keystroke;
+  const [showDebug, setShowDebug] = useState(false);
 
   return (
     <div className="glass-tile space-y-3.5 p-4">
@@ -25,16 +26,29 @@ const KeystrokePhraseBox = memo(function KeystrokePhraseBox({
           <span>{title}</span>
         </label>
 
-        <button
-          type="button"
-          data-cursor="Click"
-          onClick={resetKeystrokes}
-          disabled={disabled}
-          className="glass-pill inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold text-[#F5F3FA] hover:border-[#B9A7E8]/50 disabled:opacity-50"
-        >
-          <RotateCcw className="h-3 w-3 text-[#B9A7E8]" aria-hidden="true" />
-          <span>RESET KEYSTROKES</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {import.meta.env.DEV && (
+            <button
+              type="button"
+              onClick={() => setShowDebug((v) => !v)}
+              className="glass-pill inline-flex items-center gap-1 px-2.5 py-1 text-[10px] font-medium text-[#B9A7E8] hover:text-[#F5F3FA]"
+            >
+              <Bug className="h-3 w-3" aria-hidden="true" />
+              <span>{showDebug ? 'Hide Debug' : 'Debug'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-cursor="Click"
+            onClick={resetKeystrokes}
+            disabled={disabled}
+            className="glass-pill inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold text-[#F5F3FA] hover:border-[#B9A7E8]/50 disabled:opacity-50"
+          >
+            <RotateCcw className="h-3 w-3 text-[#B9A7E8]" aria-hidden="true" />
+            <span>RESET KEYSTROKES</span>
+          </button>
+        </div>
       </div>
 
       {/* Target Phrase with Per-Character Highlighting */}
@@ -55,36 +69,50 @@ const KeystrokePhraseBox = memo(function KeystrokePhraseBox({
         ))}
       </div>
 
-      {/* Paste/Drop/Autofill-Blocked Typing Input */}
+      {/* Real <input> directly receives keydown/keyup/input with clipboard blocked */}
       <input
         id={`${idPrefix}-phrase-input`}
         ref={refs.inputRef}
         type="text"
         disabled={disabled}
-        autoComplete="new-password"
+        autoComplete="off"
         autoCorrect="off"
         autoCapitalize="off"
         spellCheck={false}
         data-lpignore="true"
         data-form-type="other"
-        placeholder="Start typing the exact phrase above..."
+        placeholder="Type the exact phrase above..."
         onKeyDown={handlers.onKeyDown}
         onKeyUp={handlers.onKeyUp}
         onInput={handlers.onInput}
         onPaste={handlers.onPaste}
+        onCopy={handlers.onCopy}
+        onCut={handlers.onCut}
         onDrop={handlers.onDrop}
+        onContextMenu={handlers.onContextMenu}
         className="w-full rounded-xl border border-white/15 bg-[#07050D]/70 px-3.5 py-2.5 font-mono text-sm text-[#F5F3FA] placeholder:text-[#B9A7E8]/40 focus:border-[#B9A7E8]/60 focus:outline-none disabled:opacity-50"
       />
 
-      {/* Real-Time Speed Glass Progress Bar */}
+      {/* Live Speed Bar (transform: scaleX only) + Live Accuracy + Live Tier */}
       <div className="space-y-2">
-        <div className="flex items-center justify-between text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span ref={refs.zoneLabelRef} className="text-[#B9A7E8]/85">
             Start typing to measure speed
           </span>
-          <strong ref={refs.wpmTextRef} className="font-heading text-[#F5F3FA]">
-            0 WPM
-          </strong>
+          <div className="flex items-center gap-2.5">
+            <span ref={refs.accuracyTextRef} className="text-[11px] text-[#B9A7E8]/80">
+              100% acc
+            </span>
+            <span
+              ref={refs.tierLiveRef}
+              className="glass-pill px-2 py-0.5 text-[11px] font-medium text-[#B9A7E8]"
+            >
+              Tier: —
+            </span>
+            <strong ref={refs.wpmTextRef} className="font-heading text-[#F5F3FA]">
+              0 WPM
+            </strong>
+          </div>
         </div>
 
         <div className="h-2.5 w-full overflow-hidden rounded-full border border-white/10 bg-[#07050D]/70">
@@ -114,6 +142,14 @@ const KeystrokePhraseBox = memo(function KeystrokePhraseBox({
           ))}
         </div>
       </div>
+
+      {/* Dev-Only Keystroke Telemetry Inspector */}
+      {import.meta.env.DEV && showDebug && (
+        <pre
+          ref={refs.debugPreRef}
+          className="max-h-40 overflow-auto rounded-xl border border-white/10 bg-[#07050D]/90 p-2.5 font-mono text-[10px] text-[#B9A7E8]"
+        />
+      )}
     </div>
   );
 });

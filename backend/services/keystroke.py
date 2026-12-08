@@ -1,6 +1,6 @@
 """
-Pure Keystroke Biometric Validation, Template Extraction & Z-Score Matching
-All functions are pure and unit-tested without external side effects.
+Pure Keystroke Biometric Validation, Server WPM Computation, Template Extraction & Z-Score Matching
+Never trusts client-supplied WPM; recomputes elapsed duration and WPM strictly from raw events.
 """
 import math
 import statistics
@@ -10,12 +10,50 @@ MIN_DWELL_MS = 10.0
 MAX_DWELL_MS = 1200.0
 MIN_FLIGHT_MS = 0.0
 MAX_FLIGHT_MS = 4000.0
+DEFAULT_MIN_TOTAL_MS = 1500.0
 
 
-def validate_raw_events(events: list[dict[str, Any]], phrase: str) -> tuple[bool, str]:
+def compute_elapsed_ms_from_events(events: list[dict[str, Any]]) -> float:
+    """
+    Computes total phrase typing duration in milliseconds from raw events.
+    Uses monotonic `t` timestamps (time since first keydown) when provided,
+    falling back to dwell + flight summation for synthetic event sequences.
+    """
+    if not events:
+        return 0.0
+
+    has_timestamps = all(isinstance(e.get("t"), (int, float)) for e in events)
+    if has_timestamps:
+        first_t = float(events[0]["t"])
+        last_t = float(events[-1]["t"])
+        last_dwell = float(events[-1]["dwell"])
+        if last_t >= first_t and (last_t - first_t + last_dwell) > 0:
+            return round(last_t - first_t + last_dwell, 2)
+
+    total = float(events[0]["dwell"])
+    for ev in events[1:]:
+        total += float(ev.get("flight", 0.0)) + float(ev["dwell"])
+    return round(total, 2)
+
+
+def recompute_wpm_from_events(events: list[dict[str, Any]], phrase_len: int) -> float:
+    """Server-authoritative WPM = (phrase_len / 5) / minutes."""
+    elapsed_ms = compute_elapsed_ms_from_events(events)
+    if elapsed_ms <= 0 or phrase_len <= 0:
+        return 0.0
+    minutes = elapsed_ms / 60000.0
+    return round((phrase_len / 5.0) / minutes, 2)
+
+
+def validate_raw_events(
+    events: list[dict[str, Any]],
+    phrase: str,
+    min_total_ms: float = DEFAULT_MIN_TOTAL_MS,
+) -> tuple[bool, str]:
     """
     Validates raw captured keystroke events:
     - Exact count matching enrollment phrase length
+    - Rejects impossible total typing duration (< 1.5s)
     - Plausible dwell/flight millisecond ranges
     - Rejects synthetic/replayed constant-timing payloads
     """
@@ -48,6 +86,11 @@ def validate_raw_events(events: list[dict[str, Any]], phrase: str) -> tuple[bool
         dwells.append(float(dwell))
         flights.append(float(flight))
 
+    # Reject superhuman / impossible total typing duration (< 1.5s)
+    total_ms = compute_elapsed_ms_from_events(events)
+    if total_ms < min_total_ms:
+        return False, "Impossible typing duration detected (under 1.5 seconds)."
+
     # Anti-automation / anti-replay constant-value check
     if len(dwells) >= 5:
         dwell_std = statistics.pstdev(dwells)
@@ -67,14 +110,13 @@ def compute_wpm_from_events(phrase_len: int, elapsed_ms: float) -> float:
     if elapsed_ms <= 0 or phrase_len <= 0:
         return 0.0
     minutes = elapsed_ms / 60000.0
-    wpm = (phrase_len / 5.0) / minutes
-    return round(wpm, 2)
+    return round((phrase_len / 5.0) / minutes, 2)
 
 
 def build_template(events: list[dict[str, Any]], wpm: float) -> dict[str, Any]:
     """
     Builds per-position and global biometric statistics from validated events.
-    Raw events are discarded after building this compact statistical template.
+    Raw events are discarded after encrypting this compact statistical template.
     """
     dwells = [float(e["dwell"]) for e in events]
     flights = [float(e.get("flight", 0.0)) for e in events]
@@ -139,11 +181,12 @@ def match_template(template: dict[str, Any], attempt_events: list[dict[str, Any]
             z_flight = abs(flight - f_mean) / f_std
             z_errors.append(min(4.5, z_flight))
 
-    # Also compare overall mean dwell & flight drift
     attempt_dwell_mean = statistics.mean(float(e["dwell"]) for e in attempt_events)
-    attempt_flight_mean = statistics.mean(
-        float(e.get("flight", 0.0)) for e in attempt_events[1:]
-    ) if len(attempt_events) > 1 else 0.0
+    attempt_flight_mean = (
+        statistics.mean(float(e.get("flight", 0.0)) for e in attempt_events[1:])
+        if len(attempt_events) > 1
+        else 0.0
+    )
 
     global_d_z = abs(attempt_dwell_mean - template["global_dwell_mean"]) / max(
         22.0, template["global_dwell_std"]
@@ -153,7 +196,5 @@ def match_template(template: dict[str, Any], attempt_events: list[dict[str, Any]
     )
 
     mean_z = statistics.mean(z_errors) * 0.72 + (global_d_z + global_f_z) * 0.14
-
-    # Smooth exponential decay centered so human jitter (~0.35..0.75 sigma) scores >=82%
     score = 100.0 * math.exp(-0.26 * (mean_z ** 1.35))
     return round(max(0.0, min(100.0, score)), 2)

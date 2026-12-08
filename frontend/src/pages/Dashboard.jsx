@@ -95,7 +95,7 @@ export default function Dashboard() {
 
   const handleResetKeystrokeSubmit = async (event) => {
     event.preventDefault();
-    const snap = resetKeystroke.getSnapshot();
+    const snap = await resetKeystroke.getSnapshot();
 
     if (!snap.isExact) {
       showToast('Phrase not exact, try again', 'error');

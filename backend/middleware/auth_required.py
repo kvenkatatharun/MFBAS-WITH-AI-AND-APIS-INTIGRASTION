@@ -67,7 +67,18 @@ def auth_required(require_csrf: bool = True):
                     .execute()
                 )
                 rows = res.data or []
-            except Exception:
+            except Exception as exc:
+                err_str = str(exc)
+                if "PGRST205" in err_str or "Could not find the table" in err_str:
+                    return (
+                        jsonify(
+                            {
+                                "code": "SCHEMA_NOT_READY",
+                                "message": "Supabase database tables are not created yet. Run backend/supabase_migration.sql in your Supabase SQL Editor.",
+                            }
+                        ),
+                        503,
+                    )
                 return jsonify({"code": "AUTH_BACKEND_ERROR", "message": "Unable to verify session."}), 500
 
             if not rows:

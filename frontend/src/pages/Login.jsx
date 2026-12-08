@@ -31,7 +31,7 @@ export default function Login() {
 
   const handleLogin = async (event) => {
     event.preventDefault();
-    const snap = keystroke.getSnapshot();
+    const snap = await keystroke.getSnapshot();
 
     setSubmitting(true);
     try {

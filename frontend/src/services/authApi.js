@@ -25,19 +25,24 @@ async function apiRequest(path, { method = 'GET', body, csrf = false } = {}) {
     if (token) headers['X-CSRF-Token'] = token;
   }
 
+  const serializedBody = body !== undefined ? JSON.stringify(body) : undefined;
+  if (serializedBody && import.meta.env.DEV) {
+    console.log(`[MFBAS] ${method} ${path} payload bytes:`, serializedBody.length);
+  }
+
   let response;
   try {
     response = await fetch(`${API_URL}${path}`, {
       method,
       headers,
       credentials: 'include',
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body: serializedBody,
     });
-  } catch {
+  } catch (err) {
     throw {
       status: 0,
       code: 'NETWORK_ERROR',
-      message: 'Cannot reach MFBAS authentication server. Check that Flask is running.',
+      message: `Cannot reach MFBAS API (${API_URL}): ${err?.message || 'Network/CORS error'}`,
     };
   }
 

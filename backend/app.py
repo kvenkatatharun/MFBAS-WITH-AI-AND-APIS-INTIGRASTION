@@ -1,14 +1,15 @@
 """
 MFBAS Flask API Gateway Application
-- Locked CORS to FRONTEND_URL with supports_credentials=True for httpOnly cookies
-- Security response headers & structured JSON logging (zero secrets or raw keystrokes logged)
-- Rate limiting via Flask-Limiter
+- Locked CORS to FRONTEND_URL (and localhost/127.0.0.1 dev alias) with credentials=True
+- Global Exception handler ensuring JSON + CORS headers are ALWAYS returned even in debug mode
+- Security response headers, structured JSON logging, and Flask-Limiter
 """
 import json
 import logging
 
 from flask import Flask, jsonify
 from flask_cors import CORS
+from werkzeug.exceptions import HTTPException
 
 from config import Config
 from extensions import limiter
@@ -29,18 +30,27 @@ class JsonLogFormatter(logging.Formatter):
 def create_app() -> Flask:
     app = Flask(__name__)
     app.config["JSON_SORT_KEYS"] = False
-    app.config["MAX_CONTENT_LENGTH"] = 256 * 1024  # 256 KB max request payload
+    app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
+    # Never let unhandled route errors bypass JSON/CORS @app.errorhandler(Exception)
+    app.config["PROPAGATE_EXCEPTIONS"] = False
 
-    # Structured logging
     handler = logging.StreamHandler()
     handler.setFormatter(JsonLogFormatter())
     app.logger.handlers = [handler]
     app.logger.setLevel(logging.INFO)
 
-    # CORS locked to configured frontend origin
+    allowed_origins = sorted(
+        {
+            Config.FRONTEND_URL,
+            Config.FRONTEND_URL.replace("localhost", "127.0.0.1"),
+            Config.FRONTEND_URL.replace("127.0.0.1", "localhost"),
+            Config.FRONTEND_URL.replace("localhost", "[::1]"),
+        }
+    )
+
     CORS(
         app,
-        origins=[Config.FRONTEND_URL],
+        origins=allowed_origins,
         supports_credentials=True,
         allow_headers=["Content-Type", "X-CSRF-Token"],
         methods=["GET", "POST", "DELETE", "OPTIONS"],
@@ -69,8 +79,24 @@ def create_app() -> Flask:
     def handle_not_found(_err):
         return jsonify({"code": "NOT_FOUND", "message": "Endpoint not found."}), 404
 
-    @app.errorhandler(500)
-    def handle_server_error(_err):
+    @app.errorhandler(Exception)
+    def handle_unexpected_error(err):
+        if isinstance(err, HTTPException):
+            return jsonify({"code": "HTTP_ERROR", "message": err.description}), err.code
+
+        err_str = str(err)
+        app.logger.error(f"unhandled_api_error: {type(err).__name__}")
+        if "PGRST205" in err_str or "Could not find the table" in err_str:
+            return (
+                jsonify(
+                    {
+                        "code": "SCHEMA_NOT_READY",
+                        "message": "Supabase database tables are not created yet. Run backend/supabase_migration.sql in your Supabase SQL Editor.",
+                    }
+                ),
+                503,
+            )
+
         return jsonify({"code": "INTERNAL_ERROR", "message": "Unexpected server error."}), 500
 
     @app.get("/api/health")

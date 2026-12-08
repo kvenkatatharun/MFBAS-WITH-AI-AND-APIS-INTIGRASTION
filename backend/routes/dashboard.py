@@ -11,7 +11,7 @@ from extensions import limiter
 from middleware.auth_required import auth_required
 from routes.auth import KeyEventSchema, _clear_session_cookies, _error, consume_challenge_nonce
 from services.crypto import encode_pg_bytea, encrypt_template
-from services.keystroke import build_template, validate_raw_events
+from services.keystroke import build_template, recompute_wpm_from_events, validate_raw_events
 from services.supabase_client import get_admin_client, verify_user_password
 
 dashboard_bp = Blueprint("dashboard", __name__, url_prefix="/api/dashboard")
@@ -20,7 +20,7 @@ dashboard_bp = Blueprint("dashboard", __name__, url_prefix="/api/dashboard")
 class ResetKeystrokeSchema(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
     phrase: str = Field(..., min_length=1, max_length=120)
-    wpm: float = Field(..., ge=0, le=350)
+    wpm: float | None = Field(None, ge=0, le=350)
     events: list[KeyEventSchema]
     challengeNonce: str = Field(..., min_length=10, max_length=256)
 
@@ -105,42 +105,55 @@ def reset_keystroke():
         return _error(400, "INVALID_CHALLENGE", "Typing challenge expired or already used.")
 
     if data.phrase != Config.ENROLLMENT_PHRASE:
-        return _error(422, "PHRASE_MISMATCH", "Phrase not exact, try again")
-
-    if data.wpm < Config.MIN_ELIGIBLE_WPM:
-        return _error(403, "TOO_SLOW", f"Speed too low: minimum {Config.MIN_ELIGIBLE_WPM} WPM required")
+        return _error(422, "PHRASE_MISMATCH", "Phrase not exact")
 
     raw_events = [e.model_dump() for e in data.events]
-    ok_events, reason = validate_raw_events(raw_events, Config.ENROLLMENT_PHRASE)
+    ok_events, reason = validate_raw_events(
+        raw_events, Config.ENROLLMENT_PHRASE, Config.MIN_PHRASE_TOTAL_MS
+    )
     if not ok_events:
         return _error(422, "INVALID_KEYSTROKES", reason)
 
-    new_tier = assign_tier_for_wpm(data.wpm)
-    template = build_template(raw_events, data.wpm)
+    server_wpm = recompute_wpm_from_events(raw_events, len(Config.ENROLLMENT_PHRASE))
+    if server_wpm < Config.MIN_ELIGIBLE_WPM:
+        return _error(403, "TOO_SLOW", f"Speed too low: minimum {Config.MIN_ELIGIBLE_WPM} WPM")
+
+    new_tier = assign_tier_for_wpm(server_wpm)
+    template = build_template(raw_events, server_wpm)
     nonce_bytes, cipher_bytes = encrypt_template(template, Config.KEYSTROKE_ENC_KEY)
     now_iso = datetime.now(timezone.utc).isoformat()
 
     admin = get_admin_client()
-    admin.table("keystroke_templates").upsert(
-        {
-            "user_id": user["id"],
-            "nonce": encode_pg_bytea(nonce_bytes),
-            "ciphertext": encode_pg_bytea(cipher_bytes),
-            "enrolled_wpm": round(data.wpm, 2),
-            "updated_at": now_iso,
-        }
-    ).execute()
+    try:
+        admin.table("keystroke_templates").upsert(
+            {
+                "user_id": user["id"],
+                "nonce": encode_pg_bytea(nonce_bytes),
+                "ciphertext": encode_pg_bytea(cipher_bytes),
+                "enrolled_wpm": round(server_wpm, 2),
+                "updated_at": now_iso,
+            },
+            on_conflict="user_id",
+        ).execute()
 
-    admin.table("profiles").update(
-        {"tier": new_tier, "tier_locked": True}
-    ).eq("id", user["id"]).execute()
+        admin.table("profiles").update(
+            {"tier": new_tier, "tier_locked": True}
+        ).eq("id", user["id"]).execute()
+    except Exception as exc:
+        if "PGRST205" in str(exc) or "Could not find the table" in str(exc):
+            return _error(
+                503,
+                "SCHEMA_NOT_READY",
+                "Supabase tables are missing. Run backend/supabase_migration.sql in your Supabase SQL Editor first.",
+            )
+        return _error(500, "DATABASE_ERROR", "Unable to update biometric template.")
 
     return (
         jsonify(
             {
                 "message": f"Keystroke pattern reset. New locked tier: {new_tier}",
                 "tier": new_tier,
-                "enrolledWpm": round(data.wpm, 1),
+                "enrolledWpm": round(server_wpm, 1),
             }
         ),
         200,

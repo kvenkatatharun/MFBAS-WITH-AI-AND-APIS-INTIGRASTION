@@ -1,18 +1,20 @@
 /**
  * MFBAS Authentication Policy, WPM Thresholds & Tier Rules
- * Keep aligned with backend/config.py so UI feedback matches backend enforcement.
+ * Single source of truth on the frontend (mirrored by backend/config.py).
  */
 
 export const ENROLLMENT_PHRASE = 'The quick neon fox jumps over the secure dog.';
 export const MIN_ELIGIBLE_WPM = 65;
 export const MIN_MFBAS_WPM = 75;
 export const KEYSTROKE_MATCH_THRESHOLD = 80;
+export const STRICT_TIER_MATCH = false;
 
 export const TIERS = [
   {
     name: 'Initiate',
     minWpm: 75,
-    maxWpm: 79,
+    maxWpm: 79.99,
+    label: 'Initiate 75+',
     accent: '#957CE0',
     badgeBg: 'rgba(107, 79, 187, 0.28)',
     icon: 'KeyRound',
@@ -21,7 +23,8 @@ export const TIERS = [
   {
     name: 'Sentinel',
     minWpm: 80,
-    maxWpm: 89,
+    maxWpm: 89.99,
+    label: 'Sentinel 80+',
     accent: '#B9A7E8',
     badgeBg: 'rgba(143, 114, 224, 0.3)',
     icon: 'ShieldCheck',
@@ -30,7 +33,8 @@ export const TIERS = [
   {
     name: 'Guardian',
     minWpm: 90,
-    maxWpm: 94,
+    maxWpm: 94.99,
+    label: 'Guardian 90+',
     accent: '#DDD3FA',
     badgeBg: 'rgba(185, 167, 232, 0.34)',
     icon: 'Shield',
@@ -40,6 +44,7 @@ export const TIERS = [
     name: 'Phantom',
     minWpm: 95,
     maxWpm: Infinity,
+    label: 'Phantom 95+',
     accent: '#F5F3FA',
     badgeBg: 'rgba(245, 243, 250, 0.22)',
     icon: 'Sparkles',
@@ -50,15 +55,15 @@ export const TIERS = [
 export const BASIC_ELIGIBLE_TIER = {
   name: 'Initiate (Pending 75+ WPM)',
   minWpm: 65,
-  maxWpm: 74,
+  maxWpm: 74.99,
   accent: '#C9B3E6',
   badgeBg: 'rgba(155, 130, 220, 0.22)',
   icon: 'Clock',
-  description: 'Registered at 65–74 WPM; login requires 75+ WPM for MFBAS verification.',
+  description: 'Eligible at 65–74 WPM; login requires 75+ WPM for MFBAS access.',
 };
 
 /**
- * Returns tier metadata for a given WPM (inclusive lower bound).
+ * Returns live tier metadata for any WPM (inclusive lower bound).
  */
 export function getTierForWpm(wpm) {
   for (let i = TIERS.length - 1; i >= 0; i -= 1) {

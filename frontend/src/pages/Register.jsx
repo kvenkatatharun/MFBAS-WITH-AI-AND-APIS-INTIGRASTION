@@ -38,14 +38,14 @@ export default function Register() {
       return;
     }
 
-    const snap = keystroke.getSnapshot();
+    const snap = await keystroke.getSnapshot();
     if (!snap.isExact) {
-      showToast('Phrase not exact, try again', 'error');
+      showToast('Phrase not exact', 'error');
       return;
     }
 
     if (snap.wpm < MIN_ELIGIBLE_WPM) {
-      showToast('Speed too low: minimum 65 WPM required', 'error');
+      showToast('Speed too low: minimum 65 WPM', 'error');
       return;
     }
 
