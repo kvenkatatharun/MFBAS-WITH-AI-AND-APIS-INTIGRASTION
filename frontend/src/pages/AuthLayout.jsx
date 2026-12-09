@@ -1,5 +1,5 @@
 import { Suspense, lazy } from 'react';
-import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { ArrowLeft, LayoutDashboard, Lock, LogIn, Shield, UserPlus } from 'lucide-react';
 import { WebGLFallbackBackground } from '../components/CanvasErrorBoundary';
 import CustomCursor from '../components/CustomCursor';
@@ -20,8 +20,11 @@ export default function AuthLayout() {
   const { isAuthenticated, user } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
+  const location = useLocation();
   const { isTouch, prefersReducedMotion } = useIsMobile();
   const mouseRef = useMouse({ disabled: isTouch || prefersReducedMotion });
+  // Unmount R3F Canvas on /auth/dashboard so zero WebGL loop runs inside Dashboard or during leave
+  const showAuthCanvas = !location.pathname.includes('/dashboard');
 
   const handleDashboardClick = (event) => {
     if (!isAuthenticated) {
@@ -41,9 +44,13 @@ export default function AuthLayout() {
 
   return (
     <div className="relative min-h-screen bg-[#07050D] text-[#F5F3FA]">
-      <Suspense fallback={<WebGLFallbackBackground />}>
-        <AuthScene3D mouseRef={mouseRef} />
-      </Suspense>
+      {showAuthCanvas ? (
+        <Suspense fallback={<WebGLFallbackBackground />}>
+          <AuthScene3D mouseRef={mouseRef} />
+        </Suspense>
+      ) : (
+        <WebGLFallbackBackground />
+      )}
 
       <CustomCursor />
 

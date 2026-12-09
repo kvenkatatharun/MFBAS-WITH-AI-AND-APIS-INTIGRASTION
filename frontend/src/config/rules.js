@@ -1,44 +1,66 @@
 /**
- * MFBAS Authentication Policy, WPM Thresholds & Tier Rules
+ * MFBAS Frontend Policy, Band Formulas & Threshold Rules
  * Single source of truth on the frontend (mirrored by backend/config.py).
  */
 
 export const ENROLLMENT_PHRASE = 'The quick neon fox jumps over the secure dog.';
+export const ENROLL_SAMPLES = 3;
+export const ENROLL_METHOD = 'best2';
+export const ALLOW_PENDING_ACCOUNT = false;
+
 export const MIN_ELIGIBLE_WPM = 65;
 export const MIN_MFBAS_WPM = 75;
-export const KEYSTROKE_MATCH_THRESHOLD = 80;
-export const STRICT_TIER_MATCH = false;
+export const BAND_WIDTH = 5;
+export const BAND_GRACE = 2;
+export const ENFORCE_BAND_MATCH = true;
 
-export const TIERS = [
+// Light Scale-Invariant Matching Constants (Formula 5)
+export const KEYSTROKE_MATCH_THRESHOLD = 50;
+export const KEYSTROKE_REL_TOLERANCE = 0.5;
+export const KEYSTROKE_ABS_TOLERANCE = 0.35;
+export const MAX_FAILED_ATTEMPTS = 8;
+
+// Five 5-WPM Bands (non-neon purple/white/black palette)
+export const BANDS = [
   {
     name: 'Initiate',
     minWpm: 75,
-    maxWpm: 79.99,
-    label: 'Initiate 75+',
+    maxWpm: 80,
+    label: 'Initiate 75–80',
     accent: '#957CE0',
     badgeBg: 'rgba(107, 79, 187, 0.28)',
     icon: 'KeyRound',
-    description: 'Verified biometric cadence baseline.',
+    description: 'Verified biometric cadence baseline (75–80 WPM band).',
   },
   {
     name: 'Sentinel',
     minWpm: 80,
-    maxWpm: 89.99,
-    label: 'Sentinel 80+',
-    accent: '#B9A7E8',
-    badgeBg: 'rgba(143, 114, 224, 0.3)',
+    maxWpm: 85,
+    label: 'Sentinel 80–85',
+    accent: '#A994E6',
+    badgeBg: 'rgba(126, 100, 206, 0.28)',
     icon: 'ShieldCheck',
-    description: 'High-consistency rhythm profile.',
+    description: 'Balanced cadence stability (80–85 WPM band).',
   },
   {
     name: 'Guardian',
-    minWpm: 90,
-    maxWpm: 94.99,
-    label: 'Guardian 90+',
-    accent: '#DDD3FA',
-    badgeBg: 'rgba(185, 167, 232, 0.34)',
+    minWpm: 85,
+    maxWpm: 90,
+    label: 'Guardian 85–90',
+    accent: '#C2B1EE',
+    badgeBg: 'rgba(148, 122, 224, 0.3)',
     icon: 'Shield',
-    description: 'Rapid precision authentication cadence.',
+    description: 'Consistent mid-high typing cadence (85–90 WPM band).',
+  },
+  {
+    name: 'Vanguard',
+    minWpm: 90,
+    maxWpm: 95,
+    label: 'Vanguard 90–95',
+    accent: '#DDD3FA',
+    badgeBg: 'rgba(185, 167, 232, 0.32)',
+    icon: 'Compass',
+    description: 'Rapid precision cadence tier (90–95 WPM band).',
   },
   {
     name: 'Phantom',
@@ -48,28 +70,51 @@ export const TIERS = [
     accent: '#F5F3FA',
     badgeBg: 'rgba(245, 243, 250, 0.22)',
     icon: 'Sparkles',
-    description: 'Elite sub-millisecond cadence mastery.',
+    description: 'Top-band cadence mastery (95+ WPM, no upper limit).',
   },
 ];
 
+export const TIERS = BANDS;
+
 export const BASIC_ELIGIBLE_TIER = {
-  name: 'Initiate (Pending 75+ WPM)',
+  name: 'Initiate (Below 75 WPM)',
   minWpm: 65,
-  maxWpm: 74.99,
+  maxWpm: 75,
   accent: '#C9B3E6',
   badgeBg: 'rgba(155, 130, 220, 0.22)',
   icon: 'Clock',
-  description: 'Eligible at 65–74 WPM; login requires 75+ WPM for MFBAS access.',
+  description: 'Round eligible at 65+ WPM; enrolled best-2 average must reach 75+ WPM.',
 };
 
 /**
- * Returns live tier metadata for any WPM (inclusive lower bound).
+ * Formula 2: Computes enrolled_wpm from completed rounds using ENROLL_METHOD ("best2" | "median" | "mean").
  */
-export function getTierForWpm(wpm) {
-  for (let i = TIERS.length - 1; i >= 0; i -= 1) {
-    if (wpm >= TIERS[i].minWpm) {
-      return TIERS[i];
-    }
+export function computeEnrolledWpm(roundWpms = [], method = ENROLL_METHOD) {
+  if (!roundWpms.length) return 0;
+  const nums = roundWpms.map(Number).filter((n) => Number.isFinite(n));
+  if (!nums.length) return 0;
+
+  if (method === 'best2' && nums.length >= 2) {
+    const desc = [...nums].sort((a, b) => b - a);
+    return Number(((desc[0] + desc[1]) / 2).toFixed(1));
+  }
+  if (method === 'mean') {
+    const avg = nums.reduce((acc, v) => acc + v, 0) / nums.length;
+    return Number(avg.toFixed(1));
+  }
+  const asc = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(asc.length / 2);
+  const med = asc.length % 2 === 1 ? asc[mid] : (asc[mid - 1] + asc[mid]) / 2;
+  return Number(med.toFixed(1));
+}
+
+/**
+ * Formula 3: band_start = min(75 + 5 * floor((enrolled_wpm - 75) / 5), 95).
+ */
+export function getBandForWpm(wpm) {
+  if (wpm >= MIN_MFBAS_WPM) {
+    const bandStart = Math.min(75 + BAND_WIDTH * Math.floor((wpm - 75) / BAND_WIDTH), 95);
+    return BANDS.find((b) => b.minWpm === bandStart) || BANDS[BANDS.length - 1];
   }
   if (wpm >= MIN_ELIGIBLE_WPM) {
     return BASIC_ELIGIBLE_TIER;
@@ -77,14 +122,89 @@ export function getTierForWpm(wpm) {
   return null;
 }
 
-/**
- * Looks up tier metadata by persisted tier name from backend.
- */
+export function getTierForWpm(wpm) {
+  return getBandForWpm(wpm);
+}
+
 export function getTierByName(name) {
   return (
-    TIERS.find((t) => t.name === name) ||
-    (name === BASIC_ELIGIBLE_TIER.name ? BASIC_ELIGIBLE_TIER : TIERS[0])
+    BANDS.find((t) => t.name === name) ||
+    (name === BASIC_ELIGIBLE_TIER.name ? BASIC_ELIGIBLE_TIER : BANDS[0])
   );
+}
+
+/**
+ * Formula 4: allowed = max(75, band_start - 2) <= login_wpm <= band_end + 2 (no upper limit on Phantom).
+ */
+export function getAllowedLoginRange(tierName) {
+  const band = BANDS.find((t) => t.name === tierName);
+  if (!band) {
+    return {
+      bandStart: MIN_MFBAS_WPM,
+      bandEnd: Infinity,
+      allowedLow: MIN_MFBAS_WPM,
+      allowedHigh: Infinity,
+    };
+  }
+  const allowedLow = ENFORCE_BAND_MATCH
+    ? Math.max(MIN_MFBAS_WPM, band.minWpm - BAND_GRACE)
+    : MIN_MFBAS_WPM;
+  const allowedHigh =
+    ENFORCE_BAND_MATCH && Number.isFinite(band.maxWpm) ? band.maxWpm + BAND_GRACE : Infinity;
+
+  return {
+    bandStart: band.minWpm,
+    bandEnd: band.maxWpm,
+    allowedLow,
+    allowedHigh,
+  };
+}
+
+const KNOWN_TIERS_STORAGE_KEY = 'mfbas_known_tiers_v2';
+
+export function saveKnownTier(identifiers, tierName) {
+  if (typeof window === 'undefined' || !tierName) return;
+  try {
+    const raw = window.localStorage.getItem(KNOWN_TIERS_STORAGE_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    const list = Array.isArray(identifiers) ? identifiers : [identifiers];
+    list.forEach((id) => {
+      const normalized = String(id || '').trim().toLowerCase();
+      if (normalized) map[normalized] = tierName;
+    });
+    window.localStorage.setItem(KNOWN_TIERS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function lookupKnownTier(identifier) {
+  if (typeof window === 'undefined' || !identifier) return null;
+  try {
+    const raw = window.localStorage.getItem(KNOWN_TIERS_STORAGE_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw);
+    return map[String(identifier).trim().toLowerCase()] || null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearKnownTier(identifiers) {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = window.localStorage.getItem(KNOWN_TIERS_STORAGE_KEY);
+    if (!raw) return;
+    const map = JSON.parse(raw);
+    const list = Array.isArray(identifiers) ? identifiers : [identifiers];
+    list.forEach((id) => {
+      const normalized = String(id || '').trim().toLowerCase();
+      if (normalized) delete map[normalized];
+    });
+    window.localStorage.setItem(KNOWN_TIERS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 /**

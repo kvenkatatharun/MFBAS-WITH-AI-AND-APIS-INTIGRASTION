@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { gsap } from 'gsap';
+import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import {
   Activity,
   CheckCircle2,
   Clock,
+  Compass,
   KeyRound,
   Lock,
   LogOut,
@@ -17,7 +20,14 @@ import {
 } from 'lucide-react';
 import GlassCard from '../components/GlassCard';
 import KeystrokePhraseBox from '../components/KeystrokePhraseBox';
-import { MIN_ELIGIBLE_WPM, getTierByName } from '../config/rules';
+import {
+  ENROLL_SAMPLES,
+  KEYSTROKE_MATCH_THRESHOLD,
+  MIN_ELIGIBLE_WPM,
+  clearKnownTier,
+  getTierByName,
+  saveKnownTier,
+} from '../config/rules';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import useKeystroke from '../hooks/useKeystroke';
@@ -27,25 +37,32 @@ const TIER_ICON_MAP = {
   KeyRound,
   ShieldCheck,
   Shield,
+  Compass,
   Sparkles,
   Clock,
 };
 
 /**
  * Protected MFBAS Security Dashboard (/auth/dashboard)
+ * - Sub-300ms optimistic Sign Out + background keepalive server logout
+ * - Unmount cleanup aborts in-flight fetches, stops intervals/GSAP timelines
+ * - Fresh 3-round Reset Keystroke Analysis recomputing enrolled_wpm & band
+ * - Ordered full-cleanup Delete Account modal with retryable failure handling
  */
 export default function Dashboard() {
   const navigate = useNavigate();
-  const { user, setUser, logout } = useAuth();
+  const { user, setUser, clearLocalAuth, logout } = useAuth();
   const { showToast } = useToast();
 
   const [summary, setSummary] = useState(null);
   const [loading, setLoading] = useState(true);
+  const summaryAbortRef = useRef(null);
 
-  // Keystroke Reset Re-Enrollment drawer
+  // 3-Round Keystroke Reset Re-Enrollment drawer
   const [showResetBox, setShowResetBox] = useState(false);
   const [resetPassword, setResetPassword] = useState('');
-  const [resetEligible, setResetEligible] = useState(false);
+  const [resetPhraseReady, setResetPhraseReady] = useState(false);
+  const [resetSamples, setResetSamples] = useState([]);
   const [resetSubmitting, setResetSubmitting] = useState(false);
 
   // Delete Account modal
@@ -54,77 +71,119 @@ export default function Dashboard() {
   const [delPassword, setDelPassword] = useState('');
   const [delSubmitting, setDelSubmitting] = useState(false);
 
+  const completedResetWpms = useMemo(() => resetSamples.map((s) => s.wpm), [resetSamples]);
+
   const resetKeystroke = useKeystroke({
-    onEligibilityChange: useCallback((ok) => setResetEligible(ok), []),
+    completedWpms: completedResetWpms,
+    onEligibilityChange: useCallback((ok) => setResetPhraseReady(ok), []),
   });
 
-  const loadSummary = useCallback(async () => {
-    try {
-      const data = await authApi.getDashboardSummary();
-      setSummary(data);
-    } catch (err) {
-      showToast(err.message || 'Unable to load dashboard.', 'error');
-    } finally {
-      setLoading(false);
-    }
+  const loadSummary = useCallback(() => {
+    summaryAbortRef.current?.abort();
+    const controller = new AbortController();
+    summaryAbortRef.current = controller;
+
+    authApi
+      .getDashboardSummary({ signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted) setSummary(data);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted && err?.code !== 'ABORTED') {
+          showToast(err.message || 'Unable to load dashboard.', 'error');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
   }, [showToast]);
 
   useEffect(() => {
-    let active = true;
-    authApi
-      .getDashboardSummary()
-      .then((data) => {
-        if (active) setSummary(data);
-      })
-      .catch((err) => {
-        if (active) showToast(err.message || 'Unable to load dashboard.', 'error');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    loadSummary();
     return () => {
-      active = false;
+      // Stop in-flight requests and any active GSAP/ScrollTrigger animations on Dashboard leave
+      summaryAbortRef.current?.abort();
+      gsap.killTweensOf('*');
+      ScrollTrigger.getAll().forEach((st) => st.kill());
     };
-  }, [showToast]);
+  }, [loadSummary]);
 
-  const handleLogout = async () => {
-    await logout();
-    showToast('Signed out safely.', 'info');
-    navigate('/auth/login');
+  // Optimistic <300ms Sign Out: clear state synchronously, notify user, redirect immediately
+  const handleLogout = () => {
+    summaryAbortRef.current?.abort();
+    setSummary(null);
+    logout();
+    showToast('Signed out', 'info');
+    navigate('/', { replace: true });
   };
+
+  const resetRound = Math.min(ENROLL_SAMPLES, resetSamples.length + 1);
+  const isFinalResetRound = resetSamples.length + 1 >= ENROLL_SAMPLES;
 
   const handleResetKeystrokeSubmit = async (event) => {
     event.preventDefault();
     const snap = await resetKeystroke.getSnapshot();
 
     if (!snap.isExact) {
-      showToast('Phrase not exact, try again', 'error');
+      showToast('Phrase not exact, try again.', 'error');
       return;
     }
     if (snap.wpm < MIN_ELIGIBLE_WPM) {
-      showToast('Speed too low: minimum 65 WPM required', 'error');
+      showToast(`Round ${resetRound} under 65 WPM. Try this round a bit faster.`, 'error');
+      resetKeystroke.resetKeystrokes();
+      return;
+    }
+
+    const nextSamples = [
+      ...resetSamples,
+      { phrase: snap.phrase, wpm: snap.wpm, events: snap.events },
+    ];
+
+    if (nextSamples.length < ENROLL_SAMPLES) {
+      setResetSamples(nextSamples);
+      resetKeystroke.resetKeystrokes();
+      showToast(
+        `Reset round ${nextSamples.length} of ${ENROLL_SAMPLES} saved (${snap.wpm} WPM).`,
+        'info'
+      );
       return;
     }
 
     setResetSubmitting(true);
     try {
-      const res = await authApi.resetKeystroke({
-        password: resetPassword,
-        phrase: snap.phrase,
-        wpm: snap.wpm,
-        events: snap.events,
-        challengeNonce: snap.challengeNonce,
-      });
+      const payload =
+        ENROLL_SAMPLES === 1
+          ? {
+              password: resetPassword,
+              phrase: nextSamples[0].phrase,
+              wpm: nextSamples[0].wpm,
+              events: nextSamples[0].events,
+              challengeNonce: snap.challengeNonce,
+            }
+          : {
+              password: resetPassword,
+              samples: nextSamples,
+              challengeNonce: snap.challengeNonce,
+            };
+
+      const res = await authApi.resetKeystroke(payload);
 
       showToast(res.message, 'success');
+      if (user) {
+        saveKnownTier([user.username, user.email], res.tier);
+      }
       setUser((prev) => (prev ? { ...prev, tier: res.tier } : prev));
       setShowResetBox(false);
       setResetPassword('');
+      setResetSamples([]);
       resetKeystroke.resetKeystrokes();
       loadSummary();
     } catch (err) {
       showToast(err.message || 'Failed to reset keystroke analysis.', 'error');
-      resetKeystroke.refreshChallenge();
+      if (err.code === 'BELOW_MFBAS' || err.code === 'INVALID_KEYSTROKES' || err.code === 'TOO_SLOW') {
+        setResetSamples([]);
+      }
+      resetKeystroke.resetKeystrokes();
     } finally {
       setResetSubmitting(false);
     }
@@ -138,13 +197,20 @@ export default function Dashboard() {
         username: delUsername.trim(),
         password: delPassword,
       });
-      await logout();
-      showToast('Account permanently deleted.', 'success');
-      navigate('/');
-    } catch (err) {
-      showToast(err.message || 'Account deletion failed.', 'error');
-    } finally {
+
+      const currentProfile = summary?.profile || user;
+      if (currentProfile) {
+        clearKnownTier([currentProfile.username, currentProfile.email]);
+      }
+      summaryAbortRef.current?.abort();
+      clearLocalAuth();
       setDelSubmitting(false);
+      showToast('Account deleted', 'success');
+      navigate('/', { replace: true });
+    } catch (err) {
+      setDelSubmitting(false);
+      // Report step failure clearly while keeping modal open so user can retry immediately
+      showToast(err.message || 'Account deletion failed. Please retry.', 'error');
     }
   };
 
@@ -190,12 +256,12 @@ export default function Dashboard() {
         </div>
       </GlassCard>
 
-      {/* Tier Lock + Security Status Grid */}
+      {/* Band Lock + Security Status Grid */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <GlassCard className="p-5 sm:p-6">
           <div className="mb-4 flex items-center justify-between">
             <span className="text-xs font-medium tracking-[0.12em] text-[#B9A7E8] uppercase">
-              Locked Biometric Tier
+              Locked Speed Band
             </span>
             <span className="glass-pill inline-flex items-center gap-1 px-2.5 py-0.5 text-[10px] font-semibold text-[#F5F3FA]">
               <Lock className="h-3 w-3 text-[#B9A7E8]" aria-hidden="true" />
@@ -215,20 +281,28 @@ export default function Dashboard() {
                 {profile?.tier}
               </div>
               <div className="text-xs text-[#F5F3FA]/80">{tierMeta.description}</div>
+              {summary?.profile?.allowedLow && (
+                <div className="mt-1 text-[11px] text-[#DCD3FA]/85">
+                  Login window:{' '}
+                  {summary.profile.allowedHigh
+                    ? `${summary.profile.allowedLow}–${summary.profile.allowedHigh} WPM`
+                    : `${summary.profile.allowedLow}+ WPM`}
+                </div>
+              )}
             </div>
           </div>
 
           <div className="mt-4 grid grid-cols-2 gap-3 text-xs">
             <div className="glass-tile p-3">
-              <div className="text-[#B9A7E8]/75">Enrolled Speed</div>
+              <div className="text-[#B9A7E8]/75">Enrolled Speed (Best 2)</div>
               <div className="mt-0.5 font-heading text-lg font-bold text-[#F5F3FA]">
                 {loading ? '...' : `${summary?.enrolledWpm || 0} WPM`}
               </div>
             </div>
             <div className="glass-tile p-3">
-              <div className="text-[#B9A7E8]/75">Match Threshold</div>
+              <div className="text-[#B9A7E8]/75">Rhythm Match Floor</div>
               <div className="mt-0.5 font-heading text-lg font-bold text-[#F5F3FA]">
-                {summary?.securityStatus?.mfaThreshold || 80}%
+                {summary?.securityStatus?.mfaThreshold || KEYSTROKE_MATCH_THRESHOLD}%
               </div>
             </div>
           </div>
@@ -242,7 +316,7 @@ export default function Dashboard() {
                 <Activity className="h-3.5 w-3.5" aria-hidden="true" />
                 Recent Login Attempts
               </span>
-              <span className="text-[11px] text-[#B9A7E8]/75">AES-256-GCM Protected</span>
+              <span className="text-[11px] text-[#B9A7E8]/75">AES-256-GCM + EMA</span>
             </div>
 
             <div className="max-h-44 space-y-2 overflow-y-auto pr-1">
@@ -274,7 +348,7 @@ export default function Dashboard() {
         </GlassCard>
       </div>
 
-      {/* Reset Keystroke Analysis (Marked for Future Development) */}
+      {/* Reset Keystroke Analysis (3-Round Re-Enrollment) */}
       <GlassCard className="p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -283,19 +357,22 @@ export default function Dashboard() {
                 Reset Keystroke Analysis
               </h2>
               <span className="glass-pill px-2.5 py-0.5 text-[10px] font-medium text-[#B9A7E8]">
-                Future Development Module
+                3-Round Re-Enrollment
               </span>
             </div>
             <p className="text-xs text-[#B9A7E8]/80">
-              Your tier remains locked after login. Re-enroll a fresh typing sample after password
-              re-confirmation to unlock and recompute your tier (reserved here for future continuous-adaptation upgrades).
+              Your enrolled speed and band stay locked after login. Re-enroll 3 fresh rounds after
+              password confirmation to recompute your enrolled WPM and band.
             </p>
           </div>
 
           <button
             type="button"
             data-cursor="Click"
-            onClick={() => setShowResetBox((v) => !v)}
+            onClick={() => {
+              setShowResetBox((v) => !v);
+              setResetSamples([]);
+            }}
             className="glass-pill inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#F5F3FA]"
           >
             <RotateCcw className="h-3.5 w-3.5 text-[#B9A7E8]" aria-hidden="true" />
@@ -323,19 +400,43 @@ export default function Dashboard() {
               />
             </div>
 
+            {ENROLL_SAMPLES > 1 && (
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {Array.from({ length: ENROLL_SAMPLES }, (_, idx) => {
+                  const done = idx < resetSamples.length;
+                  return (
+                    <span
+                      key={idx}
+                      className={`glass-pill inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold ${
+                        done ? 'border-[#B9A7E8]/60 bg-[#6B4FBB]/45 text-[#F5F3FA]' : 'text-[#B9A7E8]/65'
+                      }`}
+                    >
+                      {done ? `Round ${idx + 1} (${resetSamples[idx].wpm} WPM)` : `Round ${idx + 1}`}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+
             <KeystrokePhraseBox
               idPrefix="dashboard-reset"
-              title="Type the phrase again to re-enroll and recompute your tier:"
+              title="Complete 3 rounds to recompute your enrolled WPM and band:"
+              roundLabel={ENROLL_SAMPLES > 1 ? `Round ${resetRound} of ${ENROLL_SAMPLES}` : ''}
+              showEstimate={ENROLL_SAMPLES > 1}
               keystroke={resetKeystroke}
               disabled={resetSubmitting}
             />
 
             <button
               type="submit"
-              disabled={!resetEligible || resetSubmitting}
+              disabled={!resetPhraseReady || resetSubmitting}
               className="glass-pill border-[#B9A7E8]/50 bg-[#6B4FBB]/55 px-6 py-2.5 font-heading text-xs font-semibold tracking-wider text-[#F5F3FA] uppercase disabled:opacity-45"
             >
-              {resetSubmitting ? 'Updating Template...' : 'Confirm & Recompute Tier'}
+              {resetSubmitting
+                ? 'Updating Template...'
+                : isFinalResetRound
+                  ? 'Confirm & Recompute Band'
+                  : `Capture Round ${resetRound} of ${ENROLL_SAMPLES}`}
             </button>
           </form>
         )}
@@ -350,7 +451,8 @@ export default function Dashboard() {
               <span>Danger Zone</span>
             </h2>
             <p className="mt-1 text-xs text-[#E8B8C8]/80">
-              Permanently deletes your encrypted keystroke template, profile, and Supabase Auth account.
+              Permanently deletes your keystroke template, audit logs, password resets, profile, and
+              Supabase Auth user.
             </p>
           </div>
           <button
@@ -389,7 +491,7 @@ export default function Dashboard() {
             </div>
             <p className="mb-4 text-xs text-[#E8B8C8]/90">
               This action is irreversible. Enter your username (<strong>{profile?.username}</strong>)
-              and password to permanently purge all data.
+              and password to purge every database row and auth user.
             </p>
             <form onSubmit={handleDeleteAccount} className="space-y-3">
               <input

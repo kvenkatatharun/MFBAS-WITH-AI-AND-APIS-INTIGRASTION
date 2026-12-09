@@ -193,11 +193,17 @@ const AuthScene3D = memo(function AuthScene3D({ mouseRef }) {
   const [tabHidden, setTabHidden] = useState(
     () => typeof document !== 'undefined' && document.hidden
   );
+  const glRef = useRef(null);
 
   useEffect(() => {
     const onVis = () => setTabHidden(document.hidden);
     document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      // Release WebGL renderer cleanly when unmounting R3F canvas
+      glRef.current?.dispose?.();
+      glRef.current = null;
+    };
   }, []);
 
   const glConfig = useMemo(
@@ -219,6 +225,9 @@ const AuthScene3D = memo(function AuthScene3D({ mouseRef }) {
           frameloop={tabHidden || prefersReducedMotion ? 'demand' : 'always'}
           camera={AUTH_CAMERA}
           gl={glConfig}
+          onCreated={({ gl }) => {
+            glRef.current = gl;
+          }}
         >
           <color attach="background" args={BG_ARGS} />
           <AuthSceneContent

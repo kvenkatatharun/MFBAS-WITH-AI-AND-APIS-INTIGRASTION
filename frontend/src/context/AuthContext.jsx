@@ -1,15 +1,24 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { authApi, setCsrfToken } from '../services/authApi';
+import { supabase } from '../services/supabaseClient';
 
 const AuthContext = createContext(null);
 
+/**
+ * Auth Session Context
+ * - Optimistic <300ms logout: clears state & CSRF synchronously, fires keepalive in background
+ * - Exposes isExitingAuth() ref check so ProtectedRoute does not race intentional sign-out/delete redirects
+ */
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [exitingAuth, setExitingAuth] = useState(false);
+  const exitTimerRef = useRef(0);
 
   const refreshAuth = useCallback(async () => {
     try {
       const res = await authApi.me();
+      setExitingAuth(false);
       setUser(res.user || null);
       if (res.csrfToken) setCsrfToken(res.csrfToken);
       return res.user || null;
@@ -22,45 +31,60 @@ export function AuthProvider({ children }) {
   }, []);
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     authApi
-      .me()
+      .me({ signal: controller.signal })
       .then((res) => {
-        if (!active) return;
         setUser(res.user || null);
         if (res.csrfToken) setCsrfToken(res.csrfToken);
       })
       .catch(() => {
-        if (active) setUser(null);
+        if (!controller.signal.aborted) setUser(null);
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
     return () => {
-      active = false;
+      controller.abort();
+      if (exitTimerRef.current) window.clearTimeout(exitTimerRef.current);
     };
   }, []);
 
-  const logout = useCallback(async () => {
-    try {
-      await authApi.logout();
-    } catch {
-      // Ignore network errors when clearing client state
-    }
+  // Synchronous local cache/session state reset used by optimistic logout & delete account
+  const clearLocalAuth = useCallback(() => {
+    setExitingAuth(true);
     setUser(null);
     setCsrfToken('');
+    supabase?.auth.signOut({ scope: 'local' }).catch(() => {});
+    if (exitTimerRef.current) window.clearTimeout(exitTimerRef.current);
+    exitTimerRef.current = window.setTimeout(() => {
+      setExitingAuth(false);
+    }, 600);
+  }, []);
+
+  // Optimistic non-blocking logout (<300ms target): clear UI first, flush server in background
+  const logout = useCallback(() => {
+    clearLocalAuth();
+    authApi.logoutKeepalive();
+  }, [clearLocalAuth]);
+
+  const setAuthenticatedUser = useCallback((nextUser) => {
+    if (nextUser) setExitingAuth(false);
+    setUser(nextUser);
   }, []);
 
   const value = useMemo(
     () => ({
       user,
       loading,
+      exitingAuth,
       isAuthenticated: Boolean(user),
-      setUser,
+      setUser: setAuthenticatedUser,
       refreshAuth,
+      clearLocalAuth,
       logout,
     }),
-    [loading, logout, refreshAuth, user]
+    [clearLocalAuth, exitingAuth, loading, logout, refreshAuth, setAuthenticatedUser, user]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

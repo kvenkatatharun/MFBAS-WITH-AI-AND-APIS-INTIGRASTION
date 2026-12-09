@@ -1,6 +1,7 @@
 /**
  * MFBAS Backend Auth & Dashboard API Client
- * Communicates with Flask API Gateway using httpOnly cookies + CSRF double-submit header.
+ * Uses httpOnly cookies + CSRF double-submit header, AbortSignal cancellation,
+ * and fire-and-forget keepalive logout for instant (<300ms) UI sign out.
  */
 
 const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:5001').replace(/\/+$/, '');
@@ -8,7 +9,7 @@ const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:5001').replac
 let memoryCsrfToken = '';
 
 export function setCsrfToken(token) {
-  if (token) memoryCsrfToken = token;
+  memoryCsrfToken = token || '';
 }
 
 function readCsrfCookie() {
@@ -18,7 +19,7 @@ function readCsrfCookie() {
   return match ? decodeURIComponent(match[1]) : '';
 }
 
-async function apiRequest(path, { method = 'GET', body, csrf = false } = {}) {
+async function apiRequest(path, { method = 'GET', body, csrf = false, signal } = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (csrf) {
     const token = readCsrfCookie();
@@ -37,8 +38,12 @@ async function apiRequest(path, { method = 'GET', body, csrf = false } = {}) {
       headers,
       credentials: 'include',
       body: serializedBody,
+      signal,
     });
   } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw { status: 0, code: 'ABORTED', message: 'Request cancelled.' };
+    }
     throw {
       status: 0,
       code: 'NETWORK_ERROR',
@@ -62,6 +67,8 @@ async function apiRequest(path, { method = 'GET', body, csrf = false } = {}) {
       status: response.status,
       code: data.code || 'REQUEST_FAILED',
       message: data.message || 'Authentication request failed.',
+      enrolledWpm: data.enrolledWpm,
+      remainingAttempts: data.remainingAttempts,
     };
   }
 
@@ -72,13 +79,21 @@ export const authApi = {
   getChallenge: () => apiRequest('/api/auth/challenge'),
   register: (payload) => apiRequest('/api/auth/register', { method: 'POST', body: payload }),
   login: (payload) => apiRequest('/api/auth/login', { method: 'POST', body: payload }),
+  // Fire-and-forget keepalive logout so UI clears instantaneously (<300ms)
+  logoutKeepalive: () => {
+    fetch(`${API_URL}/api/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      keepalive: true,
+    }).catch(() => {});
+  },
   logout: () => apiRequest('/api/auth/logout', { method: 'POST', csrf: true }),
-  me: () => apiRequest('/api/auth/me'),
+  me: (opts) => apiRequest('/api/auth/me', opts),
   forgotPassword: (email) =>
     apiRequest('/api/auth/forgot-password', { method: 'POST', body: { email } }),
   resetPassword: (payload) =>
     apiRequest('/api/auth/reset-password', { method: 'POST', body: payload }),
-  getDashboardSummary: () => apiRequest('/api/dashboard/summary'),
+  getDashboardSummary: (opts) => apiRequest('/api/dashboard/summary', opts),
   resetKeystroke: (payload) =>
     apiRequest('/api/dashboard/reset-keystroke', { method: 'POST', body: payload, csrf: true }),
   deleteAccount: (payload) =>

@@ -1,27 +1,42 @@
 """
-Protected Dashboard Routes (Summary, Keystroke Reset Re-Enrollment, Account Deletion)
+Protected Dashboard Routes
+- /summary: profile + locked band range + enrolled WPM + sanitized login audit rows
+- /reset-keystroke: requires password + fresh 3-round enrollment, recomputes enrolled_wpm & band
+- /account (DELETE): full ordered cleanup across all 4 tables + auth.admin.delete_user + retry-safe errors
 """
+import math
 from datetime import datetime, timezone
 
-from flask import Blueprint, g, jsonify, make_response, request
+from flask import Blueprint, current_app, g, jsonify, make_response, request
 from pydantic import BaseModel, Field, ValidationError
 
-from config import Config, assign_tier_for_wpm
+from config import Config, get_allowed_login_range, get_band_bounds_by_name
 from extensions import limiter
-from middleware.auth_required import auth_required
-from routes.auth import KeyEventSchema, _clear_session_cookies, _error, consume_challenge_nonce
+from middleware.auth_required import auth_required, revoke_session_token
+from routes.auth import (
+    KeyEventSchema,
+    SampleSchema,
+    _clear_session_cookies,
+    _error,
+    consume_challenge_nonce,
+    validate_and_enroll_samples,
+)
 from services.crypto import encode_pg_bytea, encrypt_template
-from services.keystroke import build_template, recompute_wpm_from_events, validate_raw_events
-from services.supabase_client import get_admin_client, verify_user_password
+from services.supabase_client import (
+    classify_supabase_error,
+    get_admin_client,
+    verify_user_password,
+)
 
 dashboard_bp = Blueprint("dashboard", __name__, url_prefix="/api/dashboard")
 
 
 class ResetKeystrokeSchema(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
-    phrase: str = Field(..., min_length=1, max_length=120)
+    phrase: str | None = Field(None, min_length=1, max_length=120)
     wpm: float | None = Field(None, ge=0, le=350)
-    events: list[KeyEventSchema]
+    events: list[KeyEventSchema] | None = None
+    samples: list[SampleSchema] | None = None
     challengeNonce: str = Field(..., min_length=10, max_length=256)
 
 
@@ -36,23 +51,31 @@ def summary():
     user = g.current_user
     admin = get_admin_client()
 
-    tpl_res = (
-        admin.table("keystroke_templates")
-        .select("enrolled_wpm,updated_at")
-        .eq("user_id", user["id"])
-        .limit(1)
-        .execute()
-    )
-    tpl = (tpl_res.data or [{}])[0]
+    try:
+        tpl_res = (
+            admin.table("keystroke_templates")
+            .select("enrolled_wpm,updated_at")
+            .eq("user_id", user["id"])
+            .limit(1)
+            .execute()
+        )
+        attempts_res = (
+            admin.table("login_attempts")
+            .select("id,ip,success,reason,created_at")
+            .eq("user_id", user["id"])
+            .order("created_at", desc=True)
+            .limit(8)
+            .execute()
+        )
+    except Exception as exc:
+        status, code, msg = classify_supabase_error(
+            exc, default_code="DATABASE_ERROR", default_message="Unable to load dashboard summary."
+        )
+        return _error(status, code, msg)
 
-    attempts_res = (
-        admin.table("login_attempts")
-        .select("id,ip,success,reason,created_at")
-        .eq("user_id", user["id"])
-        .order("created_at", desc=True)
-        .limit(8)
-        .execute()
-    )
+    tpl = (tpl_res.data or [{}])[0]
+    band_start, band_end = get_band_bounds_by_name(user["tier"])
+    allowed_low, allowed_high = get_allowed_login_range(user["tier"])
 
     return (
         jsonify(
@@ -64,6 +87,10 @@ def summary():
                     "role": user["role"],
                     "tier": user["tier"],
                     "tier_locked": user["tier_locked"],
+                    "bandStart": int(band_start),
+                    "bandEnd": None if math.isinf(band_end) else int(band_end),
+                    "allowedLow": int(allowed_low),
+                    "allowedHigh": None if math.isinf(allowed_high) else int(allowed_high),
                     "last_login_at": user["last_login_at"],
                     "created_at": user["created_at"],
                 },
@@ -83,12 +110,12 @@ def summary():
 
 
 @dashboard_bp.post("/reset-keystroke")
-@limiter.limit("6 per hour")
+@limiter.limit("10 per hour")
 @auth_required(require_csrf=True)
 def reset_keystroke():
     """
-    Re-enrolls the user's biometric keystroke template after password re-confirmation,
-    unlocking and recomputing their assigned tier.
+    Re-enrolls the user's biometric keystroke template using a fresh 3-round enrollment
+    after password confirmation, unlocking and recomputing enrolled_wpm and band.
     """
     body = request.get_json(silent=True) or {}
     try:
@@ -104,22 +131,13 @@ def reset_keystroke():
     if not consume_challenge_nonce(data.challengeNonce):
         return _error(400, "INVALID_CHALLENGE", "Typing challenge expired or already used.")
 
-    if data.phrase != Config.ENROLLMENT_PHRASE:
-        return _error(422, "PHRASE_MISMATCH", "Phrase not exact")
+    ok, enroll_res = validate_and_enroll_samples(data.samples, data.phrase, data.events)
+    if not ok:
+        return enroll_res
 
-    raw_events = [e.model_dump() for e in data.events]
-    ok_events, reason = validate_raw_events(
-        raw_events, Config.ENROLLMENT_PHRASE, Config.MIN_PHRASE_TOTAL_MS
-    )
-    if not ok_events:
-        return _error(422, "INVALID_KEYSTROKES", reason)
-
-    server_wpm = recompute_wpm_from_events(raw_events, len(Config.ENROLLMENT_PHRASE))
-    if server_wpm < Config.MIN_ELIGIBLE_WPM:
-        return _error(403, "TOO_SLOW", f"Speed too low: minimum {Config.MIN_ELIGIBLE_WPM} WPM")
-
-    new_tier = assign_tier_for_wpm(server_wpm)
-    template = build_template(raw_events, server_wpm)
+    enrolled_wpm = enroll_res["enrolled_wpm"]
+    new_tier = enroll_res["tier"]
+    template = enroll_res["template"]
     nonce_bytes, cipher_bytes = encrypt_template(template, Config.KEYSTROKE_ENC_KEY)
     now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -130,7 +148,7 @@ def reset_keystroke():
                 "user_id": user["id"],
                 "nonce": encode_pg_bytea(nonce_bytes),
                 "ciphertext": encode_pg_bytea(cipher_bytes),
-                "enrolled_wpm": round(server_wpm, 2),
+                "enrolled_wpm": round(enrolled_wpm, 2),
                 "updated_at": now_iso,
             },
             on_conflict="user_id",
@@ -140,20 +158,19 @@ def reset_keystroke():
             {"tier": new_tier, "tier_locked": True}
         ).eq("id", user["id"]).execute()
     except Exception as exc:
-        if "PGRST205" in str(exc) or "Could not find the table" in str(exc):
-            return _error(
-                503,
-                "SCHEMA_NOT_READY",
-                "Supabase tables are missing. Run backend/supabase_migration.sql in your Supabase SQL Editor first.",
-            )
-        return _error(500, "DATABASE_ERROR", "Unable to update biometric template.")
+        status, code, msg = classify_supabase_error(
+            exc, default_code="DATABASE_ERROR", default_message="Unable to update biometric template."
+        )
+        return _error(status, code, msg)
 
     return (
         jsonify(
             {
-                "message": f"Keystroke pattern reset. New locked tier: {new_tier}",
+                "message": f"Keystroke pattern reset. New locked band: {new_tier} ({round(enrolled_wpm, 1)} WPM)",
                 "tier": new_tier,
-                "enrolledWpm": round(server_wpm, 1),
+                "enrolledWpm": round(enrolled_wpm, 1),
+                "bandStart": enroll_res["band_start"],
+                "bandEnd": enroll_res["band_end"],
             }
         ),
         200,
@@ -161,10 +178,18 @@ def reset_keystroke():
 
 
 @dashboard_bp.delete("/account")
-@limiter.limit("5 per hour")
+@limiter.limit("10 per hour")
 @auth_required(require_csrf=True)
 def delete_account():
-    """Deletes keystroke template, profile, audit rows, and Supabase Auth user."""
+    """
+    Full Supabase cleanup in strict order:
+      1. keystroke_templates
+      2. login_attempts
+      3. password_resets
+      4. profiles
+      5. auth.admin.delete_user
+    Each step is idempotent so retries succeed cleanly if an earlier transient failure happened.
+    """
     body = request.get_json(silent=True) or {}
     try:
         data = DeleteAccountSchema(**body)
@@ -182,13 +207,27 @@ def delete_account():
     admin = get_admin_client()
     user_id = user["id"]
 
-    # Clean explicit dependent rows before removing Supabase Auth user (cascade)
-    admin.table("keystroke_templates").delete().eq("user_id", user_id).execute()
-    admin.table("login_attempts").delete().eq("user_id", user_id).execute()
-    admin.table("password_resets").delete().eq("user_id", user_id).execute()
-    admin.table("profiles").delete().eq("id", user_id).execute()
-    admin.auth.admin.delete_user(user_id)
+    cleanup_steps = (
+        ("keystroke_templates", lambda: admin.table("keystroke_templates").delete().eq("user_id", user_id).execute()),
+        ("login_attempts", lambda: admin.table("login_attempts").delete().eq("user_id", user_id).execute()),
+        ("password_resets", lambda: admin.table("password_resets").delete().eq("user_id", user_id).execute()),
+        ("profiles", lambda: admin.table("profiles").delete().eq("id", user_id).execute()),
+        ("auth_user", lambda: admin.auth.admin.delete_user(user_id)),
+    )
 
-    resp = make_response(jsonify({"message": "Account permanently deleted."}), 200)
+    for step_name, run_step in cleanup_steps:
+        try:
+            run_step()
+        except Exception as exc:
+            current_app.logger.error(f"account_delete_failed_at_{step_name}: {type(exc).__name__}")
+            status, code, msg = classify_supabase_error(
+                exc,
+                default_code="DELETE_FAILED",
+                default_message=f"Deletion failed while removing {step_name}. Please retry.",
+            )
+            return _error(status, code, msg)
+
+    revoke_session_token(request.cookies.get(Config.SESSION_COOKIE_NAME))
+    resp = make_response(jsonify({"message": "Account deleted"}), 200)
     _clear_session_cookies(resp)
     return resp

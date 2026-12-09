@@ -77,3 +77,14 @@ create policy "profiles_select_own"
 -- keystroke_templates: NO client policies (backend secret key only)
 -- password_resets: NO client policies (backend secret key only)
 -- login_attempts: NO client policies (backend secret key serves sanitized summary)
+
+-- ============================================================================
+-- Explicit Role Privileges (required on Supabase projects using sb_secret_ keys)
+-- ============================================================================
+
+grant usage on schema public to postgres, anon, authenticated, service_role;
+grant all privileges on table public.profiles to service_role;
+grant all privileges on table public.keystroke_templates to service_role;
+grant all privileges on table public.login_attempts to service_role;
+grant all privileges on table public.password_resets to service_role;
+grant select on table public.profiles to authenticated;

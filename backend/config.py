@@ -1,7 +1,9 @@
 """
 MFBAS Backend Configuration
-Single source of truth on the backend (mirrored by frontend/src/config/rules.js).
+Single source of truth for all speed, band, enrollment, matching, and lockout values.
+Mirrored by frontend/src/config/rules.js.
 """
+import math
 import os
 from dotenv import load_dotenv
 
@@ -42,38 +44,109 @@ class Config:
     GMAIL_CLIENT_SECRET: str = os.getenv("GMAIL_CLIENT_SECRET", "").strip()
     GMAIL_OAUTH_REFRESH_TOKEN: str = os.getenv("GMAIL_OAUTH_REFRESH_TOKEN", "").strip()
 
-    # Keystroke & Authentication Policy Rules (configurable)
+    # Enrollment & Phrase Settings
     ENROLLMENT_PHRASE: str = "The quick neon fox jumps over the secure dog."
-    MIN_ELIGIBLE_WPM: int = 65
-    MIN_MFBAS_WPM: int = 75
-    MIN_PHRASE_TOTAL_MS: float = 1500.0
-    KEYSTROKE_MATCH_THRESHOLD: float = 80.0
-    STRICT_TIER_MATCH: bool = os.getenv("STRICT_TIER_MATCH", "0") == "1"
-    MAX_FAILED_ATTEMPTS: int = 5
+    ENROLL_SAMPLES: int = 3              # Number of enrollment rounds (3 rounds)
+    ENROLL_METHOD: str = "best2"         # "best2" | "median" | "mean"
+    ALLOW_PENDING_ACCOUNT: bool = False  # Reject 65-74.9 enrolled speed cleanly (no half-working account)
+
+    # Speed Gates & 5-WPM Band Formula Constants
+    MIN_ELIGIBLE_WPM: int = 65           # Per-round minimum WPM during enrollment
+    MIN_MFBAS_WPM: int = 75              # Overall enrolled / login minimum MFBAS speed
+    MIN_PHRASE_TOTAL_MS: float = 1500.0  # Reject impossible sub-1.5s payloads
+    BAND_WIDTH: int = 5
+    BAND_GRACE: int = 2                  # Login allowed range: max(75, band_start - 2) .. band_end + 2
+    ENFORCE_BAND_MATCH: bool = os.getenv("ENFORCE_BAND_MATCH", "1") == "1"
+
+    # Light Scale-Invariant Rhythm Matching & EMA Adaptation Constants
+    KEYSTROKE_MATCH_THRESHOLD: float = 50.0  # Pass when >= 50% of normalized key steps match
+    KEYSTROKE_REL_TOLERANCE: float = 0.50    # |ref - cur| <= max(0.50 * ref, 0.35)
+    KEYSTROKE_ABS_TOLERANCE: float = 0.35
+    TEMPLATE_EMA_ALPHA: float = 0.15         # 15% learning weight after successful login
+
+    # Lockout Policy
+    MAX_FAILED_ATTEMPTS: int = 8
     LOCKOUT_WINDOW_MINUTES: int = 15
 
-    # Tier Boundaries (inclusive lower bound, evaluated top-down)
-    TIERS = [
+    # Five 5-WPM Bands (75-80 Initiate, 80-85 Sentinel, 85-90 Guardian, 90-95 Vanguard, 95+ Phantom)
+    BANDS = [
+        {"min_wpm": 75, "max_wpm": 80, "name": "Initiate"},
+        {"min_wpm": 80, "max_wpm": 85, "name": "Sentinel"},
+        {"min_wpm": 85, "max_wpm": 90, "name": "Guardian"},
+        {"min_wpm": 90, "max_wpm": 95, "name": "Vanguard"},
         {"min_wpm": 95, "max_wpm": float("inf"), "name": "Phantom"},
-        {"min_wpm": 90, "max_wpm": 94.99, "name": "Guardian"},
-        {"min_wpm": 80, "max_wpm": 89.99, "name": "Sentinel"},
-        {"min_wpm": 75, "max_wpm": 79.99, "name": "Initiate"},
     ]
-    BASIC_TIER_NAME: str = "Initiate (Pending 75+ WPM)"
+    TIERS = BANDS
+    BASIC_TIER_NAME: str = "Initiate (Below 75 WPM)"
+
+
+def compute_enrolled_wpm(round_wpms: list[float], method: str | None = None) -> float:
+    """
+    Computes enrolled_wpm from round WPMs using ENROLL_METHOD:
+    - 'best2': (best + second_best) / 2
+    - 'median': statistical median
+    - 'mean': arithmetic mean
+    """
+    if not round_wpms:
+        return 0.0
+    chosen = (method or Config.ENROLL_METHOD).lower()
+    if chosen == "best2" and len(round_wpms) >= 2:
+        top_two = sorted((float(w) for w in round_wpms), reverse=True)[:2]
+        return round((top_two[0] + top_two[1]) / 2.0, 2)
+    if chosen == "mean":
+        return round(sum(float(w) for w in round_wpms) / len(round_wpms), 2)
+    sorted_vals = sorted(float(w) for w in round_wpms)
+    mid = len(sorted_vals) // 2
+    if len(sorted_vals) % 2 == 1:
+        return round(sorted_vals[mid], 2)
+    return round((sorted_vals[mid - 1] + sorted_vals[mid]) / 2.0, 2)
+
+
+def get_band_for_wpm(enrolled_wpm: float) -> dict:
+    """
+    Applies exact formula:
+      band_start = min(75 + 5 * floor((enrolled_wpm - 75) / 5), 95)
+    Lower bound inclusive; top band (95+) has no upper limit.
+    """
+    if enrolled_wpm < Config.MIN_MFBAS_WPM:
+        return {"min_wpm": 65, "max_wpm": 75, "name": Config.BASIC_TIER_NAME}
+
+    band_start = min(
+        75 + Config.BAND_WIDTH * math.floor((enrolled_wpm - 75.0) / Config.BAND_WIDTH),
+        95,
+    )
+    for band in Config.BANDS:
+        if band["min_wpm"] == band_start:
+            return band
+    return Config.BANDS[-1]
 
 
 def assign_tier_for_wpm(wpm: float) -> str:
-    """Assigns biometric tier from recomputed enrollment WPM (inclusive lower bound)."""
-    for tier in Config.TIERS:
-        if wpm >= tier["min_wpm"]:
-            return tier["name"]
-    return Config.BASIC_TIER_NAME
+    """Returns locked band/tier name for an enrolled speed."""
+    return get_band_for_wpm(wpm)["name"]
+
+
+def get_band_bounds_by_name(band_name: str) -> tuple[float, float]:
+    """Returns raw (band_start, band_end) for a named band."""
+    for band in Config.BANDS:
+        if band["name"] == band_name:
+            return float(band["min_wpm"]), float(band["max_wpm"])
+    return float(Config.MIN_MFBAS_WPM), float("inf")
+
+
+def get_allowed_login_range(band_name: str) -> tuple[float, float]:
+    """
+    Applies Formula 4 (BAND_GRACE = 2):
+      min_allowed = max(75, band_start - 2)
+      max_allowed = band_end + 2 (or inf for top Phantom band)
+    """
+    band_start, band_end = get_band_bounds_by_name(band_name)
+    low = float(max(Config.MIN_MFBAS_WPM, band_start - Config.BAND_GRACE))
+    high = float("inf") if math.isinf(band_end) else float(band_end + Config.BAND_GRACE)
+    return low, high
 
 
 def is_wpm_in_tier(wpm: float, tier_name: str) -> bool:
-    """Checks whether a login speed falls within the user's locked tier boundaries."""
-    for tier in Config.TIERS:
-        if tier["name"] == tier_name:
-            return tier["min_wpm"] <= wpm <= tier["max_wpm"]
-    # Pending basic-tier accounts still only require >= MIN_MFBAS_WPM on login
-    return wpm >= Config.MIN_MFBAS_WPM
+    """Checks Formula 4: max(75, band_start - 2) <= login_wpm <= band_end + 2."""
+    low, high = get_allowed_login_range(tier_name)
+    return low <= wpm <= high

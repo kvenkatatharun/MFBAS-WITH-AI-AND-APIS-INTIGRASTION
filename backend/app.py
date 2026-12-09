@@ -15,6 +15,7 @@ from config import Config
 from extensions import limiter
 from routes.auth import auth_bp
 from routes.dashboard import dashboard_bp
+from services.supabase_client import classify_supabase_error
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -84,20 +85,11 @@ def create_app() -> Flask:
         if isinstance(err, HTTPException):
             return jsonify({"code": "HTTP_ERROR", "message": err.description}), err.code
 
-        err_str = str(err)
         app.logger.error(f"unhandled_api_error: {type(err).__name__}")
-        if "PGRST205" in err_str or "Could not find the table" in err_str:
-            return (
-                jsonify(
-                    {
-                        "code": "SCHEMA_NOT_READY",
-                        "message": "Supabase database tables are not created yet. Run backend/supabase_migration.sql in your Supabase SQL Editor.",
-                    }
-                ),
-                503,
-            )
-
-        return jsonify({"code": "INTERNAL_ERROR", "message": "Unexpected server error."}), 500
+        status, code, message = classify_supabase_error(
+            err, default_code="INTERNAL_ERROR", default_message="Unexpected server error."
+        )
+        return jsonify({"code": code, "message": message}), status
 
     @app.get("/api/health")
     def health():

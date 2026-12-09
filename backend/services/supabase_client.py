@@ -33,3 +33,32 @@ def verify_user_password(email: str, password: str) -> bool:
         return bool(res and res.user)
     except Exception:
         return False
+
+
+def classify_supabase_error(exc: Exception, default_code: str = "DATABASE_ERROR", default_message: str = "Unable to access Supabase database.") -> tuple[int, str, str]:
+    """Maps PostgREST / transport failures to actionable HTTP status, code, and user message."""
+    err_str = str(exc)
+    err_type = type(exc).__name__
+
+    if "PGRST205" in err_str or "Could not find the table" in err_str:
+        return (
+            503,
+            "SCHEMA_NOT_READY",
+            "Supabase tables are missing. Run backend/supabase_migration.sql in your Supabase SQL Editor first.",
+        )
+
+    if "42501" in err_str or "permission denied for table" in err_str:
+        return (
+            503,
+            "DB_PERMISSION_DENIED",
+            "Supabase service_role lacks table privileges. Run the GRANT statements in backend/supabase_migration.sql in your Supabase SQL Editor.",
+        )
+
+    if "ConnectError" in err_type or "Timeout" in err_type or "getaddrinfo" in err_str:
+        return (
+            503,
+            "SUPABASE_UNREACHABLE",
+            "Cannot reach Supabase database. Check internet access and SUPABASE_URL.",
+        )
+
+    return 500, default_code, default_message

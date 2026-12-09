@@ -1,16 +1,39 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Eye, EyeOff, KeyRound, LogIn, Mail, X } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, LogIn, Mail, Sparkles, X } from 'lucide-react';
 import GlassCard from '../components/GlassCard';
 import KeystrokePhraseBox from '../components/KeystrokePhraseBox';
+import {
+  getAllowedLoginRange,
+  lookupKnownTier,
+  saveKnownTier,
+} from '../config/rules';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import useKeystroke from '../hooks/useKeystroke';
 import { authApi } from '../services/authApi';
 
+const KEYSTROKE_RETRY_CODES = new Set([
+  'PATTERN_MISMATCH',
+  'TOO_SLOW',
+  'BELOW_MFBAS',
+  'PHRASE_MISMATCH',
+  'INVALID_KEYSTROKES',
+  'TIER_SPEED_MISMATCH',
+  'INVALID_CHALLENGE',
+]);
+
+const FRIENDLY_FALLBACKS = {
+  PATTERN_MISMATCH: 'Almost there. Type naturally and try again.',
+  TOO_SLOW: 'Try a bit faster, you can do it.',
+  BELOW_MFBAS: 'A little faster and you are in.',
+};
+
 /**
  * Biometric + Credential Login Page (/auth/login)
- * Includes Forgot Password Gmail reset glass modal.
+ * - Displays user's locked band and grace range live on the speed bar
+ * - Preserves username and password on keystroke errors; clears & refocuses only typing box
+ * - Surfaces gentle tip after 3 consecutive PATTERN_MISMATCH attempts
  */
 export default function Login() {
   const navigate = useNavigate();
@@ -21,13 +44,27 @@ export default function Login() {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [consecutivePatternFailures, setConsecutivePatternFailures] = useState(0);
 
   // Forgot password glass modal state
   const [forgotOpen, setForgotOpen] = useState(false);
   const [forgotEmail, setForgotEmail] = useState('');
   const [sendingReset, setSendingReset] = useState(false);
 
-  const keystroke = useKeystroke();
+  const knownTier = useMemo(() => lookupKnownTier(identifier), [identifier]);
+  const bandRange = useMemo(() => getAllowedLoginRange(knownTier), [knownTier]);
+
+  const keystroke = useKeystroke({
+    targetTierName: knownTier,
+    requireMfbasPass: true,
+  });
+
+  const handleIdentifierChange = (val) => {
+    setIdentifier(val);
+    if (consecutivePatternFailures > 0) {
+      setConsecutivePatternFailures(0);
+    }
+  };
 
   const handleLogin = async (event) => {
     event.preventDefault();
@@ -44,17 +81,34 @@ export default function Login() {
         challengeNonce: snap.challengeNonce,
       });
 
+      setConsecutivePatternFailures(0);
+      saveKnownTier([res.user.username, res.user.email], res.user.tier);
       setUser(res.user);
-      showToast(
-        `Verified (${res.matchScore}% rhythm match). Locked Tier: ${res.user.tier}`,
-        'success'
-      );
+      setSubmitting(false);
+
+      showToast(`Welcome back! Band verified: ${res.user.tier}`, 'success');
       navigate('/auth/dashboard');
     } catch (err) {
-      showToast(err.message || 'Verification failed.', 'error');
-      keystroke.refreshChallenge();
-    } finally {
       setSubmitting(false);
+      const friendlyMsg = err.message || FRIENDLY_FALLBACKS[err.code] || 'Verification failed.';
+      showToast(friendlyMsg, 'error');
+
+      if (err.code === 'PATTERN_MISMATCH') {
+        const nextFails = consecutivePatternFailures + 1;
+        setConsecutivePatternFailures(nextFails);
+        if (nextFails >= 3) {
+          showToast('Type naturally, do not rush or slow down on purpose.', 'info');
+        }
+      } else if (err.code === 'INVALID_CREDENTIALS') {
+        setConsecutivePatternFailures(0);
+      }
+
+      // Preserve username & password; clear ONLY typing box & refocus on keystroke errors
+      if (KEYSTROKE_RETRY_CODES.has(err.code)) {
+        keystroke.resetKeystrokes();
+      } else {
+        keystroke.refreshChallenge();
+      }
     }
   };
 
@@ -73,17 +127,31 @@ export default function Login() {
     }
   };
 
+  const bandChipText = knownTier
+    ? Number.isFinite(bandRange.allowedHigh)
+      ? `${knownTier} (${bandRange.bandStart}–${bandRange.bandEnd} • grace ${bandRange.allowedLow}–${bandRange.allowedHigh})`
+      : `${knownTier} (${bandRange.bandStart}+ • min ${bandRange.allowedLow})`
+    : null;
+
   return (
     <>
       <GlassCard variant="strong" hoverScale={1.04} maxTilt={3} className="p-5 sm:p-8">
-        <div className="mb-6">
-          <span className="glass-pill mb-2 inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-medium tracking-[0.12em] text-[#B9A7E8] uppercase">
-            <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>MFBAS Verification</span>
-          </span>
-          <h1 className="font-heading text-2xl font-bold text-[#F5F3FA] sm:text-3xl">
-            Authenticate Session
-          </h1>
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="glass-pill mb-2 inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-medium tracking-[0.12em] text-[#B9A7E8] uppercase">
+              <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>MFBAS Verification</span>
+            </span>
+            <h1 className="font-heading text-2xl font-bold text-[#F5F3FA] sm:text-3xl">
+              Authenticate Session
+            </h1>
+          </div>
+
+          {bandChipText && (
+            <span className="glass-pill px-3 py-1 text-[11px] font-medium text-[#DCD3FA]">
+              {bandChipText} WPM
+            </span>
+          )}
         </div>
 
         <form onSubmit={handleLogin} className="space-y-4">
@@ -101,7 +169,7 @@ export default function Login() {
                 required
                 maxLength={120}
                 value={identifier}
-                onChange={(e) => setIdentifier(e.target.value)}
+                onChange={(e) => handleIdentifierChange(e.target.value)}
                 placeholder="username or email"
                 className="w-full rounded-xl border border-white/15 bg-[#07050D]/65 px-3.5 py-2.5 text-sm text-[#F5F3FA] placeholder:text-[#B9A7E8]/40 focus:border-[#B9A7E8]/60 focus:outline-none"
               />
@@ -139,10 +207,20 @@ export default function Login() {
 
           <KeystrokePhraseBox
             idPrefix="login"
-            title="Type the enrollment phrase to verify your rhythm (75+ WPM):"
+            title="Type the enrollment phrase at your natural pace:"
+            targetTierName={knownTier}
+            requireMfbasPass
             keystroke={keystroke}
             disabled={submitting}
           />
+
+          {/* Rhythm Tip after 3 consecutive pattern mismatches */}
+          {consecutivePatternFailures >= 3 && (
+            <div className="glass-tile flex items-center gap-2.5 border-[#B9A7E8]/45 px-3.5 py-2.5 text-xs text-[#DCD3FA]">
+              <Sparkles className="h-4 w-4 shrink-0 text-[#B9A7E8]" aria-hidden="true" />
+              <span>Type naturally, do not rush or slow down on purpose.</span>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
             <button

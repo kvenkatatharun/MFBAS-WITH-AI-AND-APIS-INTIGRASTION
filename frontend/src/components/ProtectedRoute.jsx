@@ -6,19 +6,20 @@ import { useToast } from '../context/ToastContext';
 
 /**
  * Protected Route Guard for /auth/dashboard
- * Verifies valid backend session via AuthContext (GET /api/auth/me).
+ * - Verifies valid backend session via AuthContext (GET /api/auth/me)
+ * - Redirects cleanly to "/" without spurious lock toast during intentional logout / account delete
  */
 export default function ProtectedRoute({ children }) {
-  const { isAuthenticated, loading } = useAuth();
+  const { isAuthenticated, loading, exitingAuth } = useAuth();
   const { showToast } = useToast();
   const notifiedRef = useRef(false);
 
   useEffect(() => {
-    if (!loading && !isAuthenticated && !notifiedRef.current) {
+    if (!loading && !isAuthenticated && !exitingAuth && !notifiedRef.current) {
       notifiedRef.current = true;
       showToast('Login and pass MFBAS verification to unlock', 'info');
     }
-  }, [isAuthenticated, loading, showToast]);
+  }, [exitingAuth, isAuthenticated, loading, showToast]);
 
   if (loading) {
     return (
@@ -32,7 +33,7 @@ export default function ProtectedRoute({ children }) {
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/auth/login" replace />;
+    return <Navigate to={exitingAuth ? '/' : '/auth/login'} replace />;
   }
 
   return children;
