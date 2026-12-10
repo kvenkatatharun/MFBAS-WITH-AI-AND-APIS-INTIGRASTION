@@ -22,6 +22,9 @@ def app_client(monkeypatch):
         "KEYSTROKE_ENC_KEY",
         base64.b64encode(os.urandom(32)).decode("ascii"),
     )
+    # Isolate unit test client from real .env Gmail credentials
+    monkeypatch.setattr(Config, "GMAIL_EMAIL", "")
+    monkeypatch.setattr(Config, "GMAIL_APP_PASSWORD", "")
     app = create_app()
     app.config["TESTING"] = True
     with app.test_client() as client:

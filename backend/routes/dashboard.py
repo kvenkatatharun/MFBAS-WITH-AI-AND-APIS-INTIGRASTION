@@ -22,6 +22,8 @@ from routes.auth import (
     validate_and_enroll_samples,
 )
 from services.crypto import encode_pg_bytea, encrypt_template
+from services.device import is_keystroke_capable
+from services.notify import send_account_deleted_email, send_keystroke_reset_email
 from services.supabase_client import (
     classify_supabase_error,
     get_admin_client,
@@ -64,7 +66,7 @@ def summary():
             .select("id,ip,success,reason,created_at")
             .eq("user_id", user["id"])
             .order("created_at", desc=True)
-            .limit(8)
+            .limit(10)
             .execute()
         )
     except Exception as exc:
@@ -74,8 +76,19 @@ def summary():
         return _error(status, code, msg)
 
     tpl = (tpl_res.data or [{}])[0]
-    band_start, band_end = get_band_bounds_by_name(user["tier"])
-    allowed_low, allowed_high = get_allowed_login_range(user["tier"])
+    enrollment_status = user.get("enrollment_status") or "full"
+    if enrollment_status == "otp_only" or user.get("tier") == "OTP Only":
+        band_start_val = None
+        band_end_val = None
+        allowed_low_val = None
+        allowed_high_val = None
+    else:
+        band_start, band_end = get_band_bounds_by_name(user["tier"])
+        allowed_low, allowed_high = get_allowed_login_range(user["tier"])
+        band_start_val = int(band_start)
+        band_end_val = None if math.isinf(band_end) else int(band_end)
+        allowed_low_val = int(allowed_low)
+        allowed_high_val = None if math.isinf(allowed_high) else int(allowed_high)
 
     return (
         jsonify(
@@ -87,10 +100,11 @@ def summary():
                     "role": user["role"],
                     "tier": user["tier"],
                     "tier_locked": user["tier_locked"],
-                    "bandStart": int(band_start),
-                    "bandEnd": None if math.isinf(band_end) else int(band_end),
-                    "allowedLow": int(allowed_low),
-                    "allowedHigh": None if math.isinf(allowed_high) else int(allowed_high),
+                    "enrollmentStatus": enrollment_status,
+                    "bandStart": band_start_val,
+                    "bandEnd": band_end_val,
+                    "allowedLow": allowed_low_val,
+                    "allowedHigh": allowed_high_val,
                     "last_login_at": user["last_login_at"],
                     "created_at": user["created_at"],
                 },
@@ -100,6 +114,7 @@ def summary():
                 "securityStatus": {
                     "encryption": "AES-256-GCM",
                     "sessionMode": "httpOnly JWT + CSRF",
+                    "authMethod": getattr(g, "auth_method", "keystroke"),
                     "tierLocked": bool(user.get("tier_locked", True)),
                     "mfaThreshold": Config.KEYSTROKE_MATCH_THRESHOLD,
                 },
@@ -114,9 +129,16 @@ def summary():
 @auth_required(require_csrf=True)
 def reset_keystroke():
     """
-    Re-enrolls the user's biometric keystroke template using a fresh 3-round enrollment
-    after password confirmation, unlocking and recomputing enrolled_wpm and band.
+    Re-enrolls or initially adds the user's biometric keystroke template using 3 rounds
+    after password confirmation (desktop/laptop only). Sets enrollment_status='full'.
     """
+    if not is_keystroke_capable(request):
+        return _error(
+            403,
+            "KEYSTROKE_DESKTOP_ONLY",
+            "Available on desktop and laptop. Keystroke enrollment requires a physical keyboard.",
+        )
+
     body = request.get_json(silent=True) or {}
     try:
         data = ResetKeystrokeSchema(**body)
@@ -155,13 +177,16 @@ def reset_keystroke():
         ).execute()
 
         admin.table("profiles").update(
-            {"tier": new_tier, "tier_locked": True}
+            {"tier": new_tier, "tier_locked": True, "enrollment_status": "full"}
         ).eq("id", user["id"]).execute()
     except Exception as exc:
         status, code, msg = classify_supabase_error(
             exc, default_code="DATABASE_ERROR", default_message="Unable to update biometric template."
         )
         return _error(status, code, msg)
+
+    # Non-blocking background keystroke reset confirmation
+    send_keystroke_reset_email(user, {"ip": request.remote_addr or "", "tier": new_tier, "enrolled_wpm": round(enrolled_wpm, 1), "band_start": enroll_res["band_start"], "band_end": enroll_res["band_end"]})
 
     return (
         jsonify(
@@ -209,6 +234,7 @@ def delete_account():
 
     cleanup_steps = (
         ("keystroke_templates", lambda: admin.table("keystroke_templates").delete().eq("user_id", user_id).execute()),
+        ("otp_codes", lambda: admin.table("otp_codes").delete().eq("user_id", user_id).execute()),
         ("login_attempts", lambda: admin.table("login_attempts").delete().eq("user_id", user_id).execute()),
         ("password_resets", lambda: admin.table("password_resets").delete().eq("user_id", user_id).execute()),
         ("profiles", lambda: admin.table("profiles").delete().eq("id", user_id).execute()),
@@ -228,6 +254,8 @@ def delete_account():
             return _error(status, code, msg)
 
     revoke_session_token(request.cookies.get(Config.SESSION_COOKIE_NAME))
+    # Non-blocking background account-deleted confirmation
+    send_account_deleted_email(user, {"ip": request.remote_addr or ""})
     resp = make_response(jsonify({"message": "Account deleted"}), 200)
     _clear_session_cookies(resp)
     return resp

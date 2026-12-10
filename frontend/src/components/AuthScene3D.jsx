@@ -24,12 +24,19 @@ const KEY_OFFSETS = [
  * Calm rotating glass shield + instanced floating keys + soft bokeh particles (<250).
  * No MeshTransmissionMaterial and no Bloom for locked 60fps.
  */
-function AuthSceneContent({ mouseRef, isMobile, prefersReducedMotion }) {
+function AuthSceneContent({ mouseRef, isMobile, prefersReducedMotion, transitionImpulse = 0 }) {
   const parallaxRef = useRef(null);
   const shieldRef = useRef(null);
   const ringRef = useRef(null);
   const keysInstRef = useRef(null);
   const particlesRef = useRef(null);
+  const driftRef = useRef(0);
+
+  // Subtle camera/scene drift pulse whenever user switches route or login gateway
+  useEffect(() => {
+    if (prefersReducedMotion || !transitionImpulse) return;
+    driftRef.current = transitionImpulse % 2 === 0 ? 0.14 : -0.14;
+  }, [transitionImpulse, prefersReducedMotion]);
 
   const particleCount = isMobile ? 100 : 220;
 
@@ -128,9 +135,10 @@ function AuthSceneContent({ mouseRef, isMobile, prefersReducedMotion }) {
     if (particlesRef.current) particlesRef.current.rotation.y += delta * 0.015;
 
     if (parallaxRef.current && mouseRef?.current) {
+      driftRef.current = THREE.MathUtils.damp(driftRef.current, 0, 2.4, delta);
       parallaxRef.current.rotation.y = THREE.MathUtils.damp(
         parallaxRef.current.rotation.y,
-        mouseRef.current.nx * 0.09,
+        mouseRef.current.nx * 0.09 + driftRef.current,
         3.5,
         delta
       );
@@ -187,7 +195,7 @@ function AuthSceneContent({ mouseRef, isMobile, prefersReducedMotion }) {
 /**
  * Calm, Single-Canvas 3D Background for /auth and /reset-password
  */
-const AuthScene3D = memo(function AuthScene3D({ mouseRef }) {
+const AuthScene3D = memo(function AuthScene3D({ mouseRef, transitionImpulse = 0 }) {
   const { isMobile, prefersReducedMotion } = useIsMobile();
   const [webGLOk] = useState(() => hasWebGLSupport());
   const [tabHidden, setTabHidden] = useState(
@@ -234,6 +242,7 @@ const AuthScene3D = memo(function AuthScene3D({ mouseRef }) {
             mouseRef={mouseRef}
             isMobile={isMobile}
             prefersReducedMotion={prefersReducedMotion}
+            transitionImpulse={transitionImpulse}
           />
         </Canvas>
       </div>

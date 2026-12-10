@@ -62,18 +62,20 @@ def is_jti_revoked(jti: str | None) -> bool:
         return True
 
 
-def issue_session_tokens(user_profile: dict) -> tuple[str, str]:
+def issue_session_tokens(user_profile: dict, auth_method: str = "keystroke") -> tuple[str, str]:
     """Creates signed JWT session cookie value + matching CSRF double-submit token."""
     if not Config.JWT_SECRET:
         raise RuntimeError("JWT_SECRET is not configured.")
 
     now = int(time.time())
     csrf_token = secrets.token_urlsafe(32)
+    normalized_method = "otp_zen" if auth_method == "otp_zen" else "keystroke"
     payload = {
         "sub": user_profile["id"],
         "username": user_profile["username"],
         "role": user_profile["role"],
         "sv": int(user_profile.get("session_version", 1)),
+        "am": normalized_method,
         "jti": secrets.token_urlsafe(16),
         "csrf": csrf_token,
         "iat": now,
@@ -112,7 +114,7 @@ def auth_required(require_csrf: bool = True):
                 admin = get_admin_client()
                 res = (
                     admin.table("profiles")
-                    .select("id,username,email,role,tier,tier_locked,session_version,last_login_at,created_at")
+                    .select("id,username,email,role,tier,tier_locked,enrollment_status,session_version,last_login_at,created_at")
                     .eq("id", claims["sub"])
                     .limit(1)
                     .execute()
@@ -133,6 +135,7 @@ def auth_required(require_csrf: bool = True):
 
             g.current_user = profile
             g.csrf_token = claims.get("csrf", "")
+            g.auth_method = "otp_zen" if claims.get("am") == "otp_zen" else "keystroke"
             return fn(*args, **kwargs)
 
         return wrapper

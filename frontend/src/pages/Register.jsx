@@ -147,7 +147,8 @@ export default function Register() {
   };
 
   return (
-    <GlassCard variant="strong" hoverScale={1.04} maxTilt={3} className="p-5 sm:p-8">
+    <GlassCard variant="strong" hoverScale={1.04} maxTilt={5} className="glass-sheen-host p-5 sm:p-8">
+      <span className="glass-sheen-bar" aria-hidden="true" />
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div>
           <span className="glass-pill mb-2 inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-medium tracking-[0.12em] text-[#B9A7E8] uppercase">

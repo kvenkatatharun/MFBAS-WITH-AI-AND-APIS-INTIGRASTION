@@ -1,12 +1,31 @@
 """
 Supabase Service Client Helpers
-Uses SUPABASE_SECRET_KEY strictly on the backend. Password verification uses an
-isolated ephemeral client so the shared admin client authorization never mutates.
+Uses SUPABASE_SECRET_KEY strictly on the backend.
+Maintains warm singleton clients + pooled keepalive httpx connection for password checks
+to eliminate per-request create_client() TLS/client construction overhead.
 """
 from functools import lru_cache
+import logging
+
+import httpx
 from supabase import Client, ClientOptions, create_client
 
 from config import Config
+
+logger = logging.getLogger("mfbas.supabase")
+
+_AUTH_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _get_auth_http_client() -> httpx.Client:
+    """Returns pooled persistent httpx.Client shared across password checks."""
+    global _AUTH_HTTP_CLIENT
+    if _AUTH_HTTP_CLIENT is None:
+        _AUTH_HTTP_CLIENT = httpx.Client(
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return _AUTH_HTTP_CLIENT
 
 
 @lru_cache(maxsize=1)
@@ -19,18 +38,41 @@ def get_admin_client() -> Client:
     return create_client(Config.SUPABASE_URL, Config.SUPABASE_SECRET_KEY, options=options)
 
 
+def warm_supabase_clients() -> None:
+    """Pre-initializes admin client & opens keepalive sockets at Flask startup."""
+    if not Config.SUPABASE_URL or not Config.SUPABASE_SECRET_KEY:
+        return
+    try:
+        admin = get_admin_client()
+        admin.table("profiles").select("id").limit(1).execute()
+        _get_auth_http_client().get(
+            f"{Config.SUPABASE_URL.rstrip('/')}/auth/v1/health",
+            headers={"apikey": Config.SUPABASE_SECRET_KEY},
+        )
+    except Exception as exc:
+        logger.warning(f"supabase_warmup_skipped reason={type(exc).__name__}")
+
+
 def verify_user_password(email: str, password: str) -> bool:
     """
-    Verifies a user's email & password against Supabase Auth using an isolated
-    ephemeral client so service-role state is never altered.
+    Verifies user email & password via pooled keepalive GoTrue request without
+    creating a brand-new Supabase client on every request.
     """
-    if not email or not password:
+    if not email or not password or not Config.SUPABASE_URL or not Config.SUPABASE_SECRET_KEY:
         return False
     try:
-        options = ClientOptions(auto_refresh_token=False, persist_session=False)
-        ephemeral = create_client(Config.SUPABASE_URL, Config.SUPABASE_SECRET_KEY, options=options)
-        res = ephemeral.auth.sign_in_with_password({"email": email, "password": password})
-        return bool(res and res.user)
+        resp = _get_auth_http_client().post(
+            f"{Config.SUPABASE_URL.rstrip('/')}/auth/v1/token?grant_type=password",
+            headers={
+                "apikey": Config.SUPABASE_SECRET_KEY,
+                "Content-Type": "application/json",
+            },
+            json={"email": email, "password": password},
+        )
+        if resp.status_code != 200:
+            return False
+        data = resp.json()
+        return bool(data.get("user") or data.get("access_token"))
     except Exception:
         return False
 
@@ -41,10 +83,23 @@ def classify_supabase_error(exc: Exception, default_code: str = "DATABASE_ERROR"
     err_type = type(exc).__name__
 
     if "PGRST205" in err_str or "Could not find the table" in err_str:
+        if "otp_codes" in err_str:
+            return (
+                503,
+                "SCHEMA_NOT_READY",
+                "OTP table 'otp_codes' is missing. Run the otp_codes SQL block from backend/supabase_migration.sql in your Supabase SQL Editor.",
+            )
         return (
             503,
             "SCHEMA_NOT_READY",
             "Supabase tables are missing. Run backend/supabase_migration.sql in your Supabase SQL Editor first.",
+        )
+
+    if "42703" in err_str or "enrollment_status" in err_str:
+        return (
+            503,
+            "SCHEMA_NOT_READY",
+            "Column 'enrollment_status' is missing on profiles. Run the updated backend/supabase_migration.sql in your Supabase SQL Editor.",
         )
 
     if "42501" in err_str or "permission denied for table" in err_str:

@@ -1,0 +1,521 @@
+"""
+MFBAS Email Templates (Email-Safe Table HTML + Plain-Text Alternative)
+- Strictly non-neon dark glass-inspired palette (#07050D bg, #2A1B4E->#6B4FBB header, #1A1230 card, #B9A7E8 borders, #F5F3FA text)
+- Works across Gmail Web, Gmail Mobile, Outlook & Apple Mail (no backdrop-filter, no external images)
+- Escapes all dynamic fields cleanly via html.escape
+"""
+from datetime import datetime, timedelta, timezone
+import html
+import math
+import re
+from string import Template
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from config import Config, get_band_bounds_by_name
+from services.device import classify_device_from_headers, device_display_label
+
+
+# Pre-built at module load once so send-time only substitutes $safe_title and $body_content
+_EMAIL_SHELL_TEMPLATE = Template("""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>$safe_title</title>
+</head>
+<body style="margin:0;padding:24px 12px;background-color:#07050D;font-family:'Segoe UI',Arial,Helvetica,sans-serif;color:#F5F3FA;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#07050D" style="background-color:#07050D;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#1A1230" style="max-width:600px;background-color:#1A1230;border:1px solid #B9A7E8;border-radius:18px;overflow:hidden;">
+          <tr>
+            <td bgcolor="#2A1B4E" style="padding:26px 28px;background-color:#2A1B4E;background-image:linear-gradient(135deg,#2A1B4E,#6B4FBB);border-bottom:1px solid #B9A7E8;">
+              <div style="font-size:22px;font-weight:800;letter-spacing:6px;color:#F5F3FA;text-transform:uppercase;margin-bottom:4px;">MFBAS</div>
+              <div style="font-size:12px;letter-spacing:0.6px;color:#E5DFF5;">Multi-Factor Biometric Authentication System</div>
+            </td>
+          </tr>
+          <tr>
+            <td bgcolor="#1A1230" style="padding:26px 28px;background-color:#1A1230;">
+              $body_content
+            </td>
+          </tr>
+          <tr>
+            <td bgcolor="#120C22" style="padding:16px 28px;background-color:#120C22;border-top:1px solid #3C2D66;font-size:11px;line-height:1.5;color:#B9A7E8;">
+              This is an automated security message from MFBAS. Please do not reply.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>""")
+
+
+def _resolve_tz(tz_name: str):
+    """Resolves configured IANA timezone cleanly even on Windows without tzdata."""
+    try:
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, Exception):
+        if tz_name in ("Asia/Kolkata", "Asia/Calcutta", "IST"):
+            return timezone(timedelta(hours=5, minutes=30), name="IST")
+        return timezone.utc
+
+
+def format_timestamp_tz(dt: datetime | None = None, tz_name: str | None = None) -> str:
+    """Formats datetime like '10 Dec 2026, 09:42 PM IST'."""
+    target_tz = _resolve_tz((tz_name or Config.MAIL_TZ or "Asia/Kolkata").strip())
+    moment = (dt or datetime.now(timezone.utc)).astimezone(target_tz)
+    label = moment.tzname() or "IST"
+    if label in ("India Standard Time", "+0530"):
+        label = "IST"
+    return moment.strftime(f"%d %b %Y, %I:%M %p {label}")
+
+
+def parse_user_agent(ua: str | None) -> str:
+    """Parses raw HTTP User-Agent string into readable 'Browser on OS'."""
+    raw = (ua or "").strip()
+    if not raw:
+        return "Unknown browser on Unknown device"
+
+    if "Edg/" in raw:
+        browser = "Microsoft Edge"
+    elif "OPR/" in raw or "Opera" in raw:
+        browser = "Opera"
+    elif "Chrome/" in raw and "Chromium" not in raw:
+        browser = "Google Chrome"
+    elif "Firefox/" in raw:
+        browser = "Mozilla Firefox"
+    elif "Safari/" in raw and "Chrome/" not in raw:
+        browser = "Apple Safari"
+    else:
+        browser = "Web Browser"
+
+    if "iPhone" in raw:
+        os_name = "iPhone (iOS)"
+    elif "iPad" in raw:
+        os_name = "iPadOS"
+    elif "Android" in raw:
+        os_name = "Android"
+    elif "Windows NT" in raw:
+        os_name = "Windows"
+    elif "Mac OS X" in raw or "Macintosh" in raw:
+        os_name = "macOS"
+    elif "Linux" in raw:
+        os_name = "Linux"
+    else:
+        os_name = "Desktop"
+
+    return f"{browser} on {os_name}"
+
+
+def format_band_summary(band_name: str | None, band_start: int | None = None, band_end: int | None = None) -> str:
+    """Formats band & speed range cleanly, e.g. 'Initiate, 75 to 80 WPM' or 'Phantom, 95+ WPM'."""
+    name = (band_name or "Initiate").strip()
+    if band_start is None:
+        start_val, end_val = get_band_bounds_by_name(name)
+        band_start = int(start_val)
+        band_end = None if math.isinf(end_val) else int(end_val)
+
+    if band_end is None:
+        return f"{name}, {band_start}+ WPM"
+    return f"{name}, {band_start} to {band_end} WPM"
+
+
+def _esc(val: object) -> str:
+    return html.escape(str(val if val is not None else ""), quote=True)
+
+
+def _about_mfbas_html() -> str:
+    bullets = [
+        "MFBAS = Multi-Factor Biometric Authentication System.",
+        "Three layers: Password, Keystroke Dynamics (your typing rhythm and speed), and Attribute-Based Access Control (ABAC).",
+        "AI Risk Analysis and Malware Detection watch for threats.",
+        "Your typing pattern is encrypted (AES-256-GCM). Your raw keystrokes and password are never emailed or stored in plain text.",
+    ]
+    items_html = "".join(
+        f'<tr><td valign="top" style="padding:4px 8px 4px 0;color:#B9A7E8;font-size:13px;">&#8226;</td>'
+        f'<td style="padding:4px 0;color:#E5DFF5;font-size:13px;line-height:1.5;">{_esc(line)}</td></tr>'
+        for line in bullets
+    )
+    return (
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+        'style="margin:18px 0 0 0;background-color:#130D24;border:1px solid #4A3880;border-radius:12px;">'
+        '<tr><td style="padding:16px 18px;">'
+        '<div style="font-size:11px;font-weight:700;letter-spacing:1.6px;text-transform:uppercase;color:#B9A7E8;margin-bottom:8px;">What is MFBAS</div>'
+        f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0">{items_html}</table>'
+        '</td></tr></table>'
+    )
+
+
+def _about_mfbas_text() -> str:
+    return (
+        "What is MFBAS:\n"
+        "- MFBAS = Multi-Factor Biometric Authentication System.\n"
+        "- Three layers: Password, Keystroke Dynamics (your typing rhythm and speed), and Attribute-Based Access Control (ABAC).\n"
+        "- AI Risk Analysis and Malware Detection watch for threats.\n"
+        "- Your typing pattern is encrypted (AES-256-GCM). Your raw keystrokes and password are never emailed or stored in plain text."
+    )
+
+
+def render_email(
+    title: str,
+    blocks: list[dict],
+    include_about: bool = True,
+    show_dashboard_button: bool = True,
+) -> tuple[str, str]:
+    """
+    Reusable glass-styled email base layout:
+    - Table structure, max-width 600px, #07050D page background, #2A1B4E->#6B4FBB header, #1A1230 card
+    - Block types supported: 'heading', 'paragraph', 'info_rows', 'badge', 'button', 'security_note', 'otp_code'
+    Returns (html_body, plain_text_body).
+    """
+    dashboard_url = f"{Config.FRONTEND_URL}/auth/dashboard"
+    rendered_blocks: list[str] = []
+    text_parts: list[str] = ["MFBAS - Multi-Factor Biometric Authentication System", ""]
+
+    for block in blocks:
+        kind = block.get("type")
+        if kind == "heading":
+            txt = _esc(block["text"])
+            rendered_blocks.append(
+                f'<h1 style="margin:0 0 12px 0;font-size:21px;line-height:1.35;font-weight:700;color:#F5F3FA;">{txt}</h1>'
+            )
+            text_parts.append(str(block["text"]))
+        elif kind == "paragraph":
+            txt = _esc(block["text"])
+            rendered_blocks.append(
+                f'<p style="margin:0 0 14px 0;font-size:14px;line-height:1.6;color:#E5DFF5;">{txt}</p>'
+            )
+            text_parts.append(str(block["text"]))
+        elif kind == "badge":
+            lbl = _esc(block.get("label", "Band"))
+            val = _esc(block["text"])
+            rendered_blocks.append(
+                '<table role="presentation" cellspacing="0" cellpadding="0" style="margin:10px 0 14px 0;">'
+                '<tr><td style="padding:7px 14px;background-color:#2A1B4E;border:1px solid #B9A7E8;border-radius:999px;font-size:12px;font-weight:600;color:#F5F3FA;">'
+                f'<span style="color:#B9A7E8;">{lbl}:</span> {val}'
+                '</td></tr></table>'
+            )
+            text_parts.append(f"{block.get('label', 'Band')}: {block['text']}")
+        elif kind == "info_rows":
+            rows_html = ""
+            for label, value in block.get("rows", []):
+                rows_html += (
+                    '<tr>'
+                    f'<td style="padding:7px 10px 7px 0;font-size:12px;font-weight:600;color:#B9A7E8;border-bottom:1px solid #2F2352;width:36%;">{_esc(label)}</td>'
+                    f'<td style="padding:7px 0;font-size:13px;color:#F5F3FA;border-bottom:1px solid #2F2352;">{_esc(value)}</td>'
+                    '</tr>'
+                )
+                text_parts.append(f"- {label}: {value}")
+            rendered_blocks.append(
+                '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+                'style="margin:12px 0 16px 0;background-color:#130D24;border:1px solid #533D8B;border-radius:12px;">'
+                f'<tr><td style="padding:12px 16px;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0">{rows_html}</table></td></tr>'
+                '</table>'
+            )
+        elif kind == "button":
+            btn_label = _esc(block["text"])
+            btn_url = _esc(block["url"])
+            rendered_blocks.append(
+                '<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:18px 0 12px 0;">'
+                '<tr><td align="center" bgcolor="#6B4FBB" '
+                'style="border-radius:12px;background-color:#6B4FBB;border:1px solid #B9A7E8;mso-padding-alt:12px 24px;">'
+                f'<a href="{btn_url}" target="_blank" '
+                'style="display:inline-block;min-width:160px;min-height:44px;line-height:44px;padding:0 24px;'
+                'font-family:\'Segoe UI\',Arial,sans-serif;font-size:14px;font-weight:700;letter-spacing:0.4px;'
+                f'color:#F5F3FA;text-decoration:none;text-align:center;">{btn_label}</a>'
+                '</td></tr></table>'
+            )
+            text_parts.append(f"{block['text']}: {block['url']}")
+        elif kind == "security_note":
+            txt = _esc(block["text"])
+            rendered_blocks.append(
+                f'<p style="margin:14px 0 8px 0;font-size:13px;line-height:1.5;color:#B9A7E8;font-weight:600;">{txt}</p>'
+            )
+            text_parts.append(str(block["text"]))
+        # OTP ZEN code card block (#1A1230 card with #B9A7E8 border and spaced digits)
+        elif kind == "otp_code":
+            spaced = _esc(" ".join(list(str(block["code"]).strip())))
+            caption = _esc(block.get("caption", "One-Time Verification Code"))
+            rendered_blocks.append(
+                '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+                'style="margin:16px 0 18px 0;background-color:#1A1230;border:1px solid #B9A7E8;border-radius:14px;">'
+                '<tr><td align="center" style="padding:20px 16px;">'
+                f'<div style="font-size:11px;font-weight:600;letter-spacing:1.4px;text-transform:uppercase;color:#B9A7E8;margin-bottom:8px;">{caption}</div>'
+                f'<div style="font-size:32px;font-weight:800;letter-spacing:10px;color:#F5F3FA;font-family:\'Segoe UI\',Arial,monospace;">{spaced}</div>'
+                '</td></tr></table>'
+            )
+            text_parts.append(f"{block.get('caption', 'Code')}: {spaced}")
+
+    if include_about:
+        rendered_blocks.append(_about_mfbas_html())
+        text_parts.append("")
+        text_parts.append(_about_mfbas_text())
+
+    # Default bulletproof dashboard shortcut if caller did not already include Open Dashboard
+    if show_dashboard_button and all(b.get("url") != dashboard_url for b in blocks if b.get("type") == "button"):
+        rendered_blocks.append(
+            '<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:20px 0 6px 0;">'
+            '<tr><td align="center" bgcolor="#6B4FBB" '
+            'style="border-radius:12px;background-color:#6B4FBB;border:1px solid #B9A7E8;mso-padding-alt:12px 24px;">'
+            f'<a href="{_esc(dashboard_url)}" target="_blank" '
+            'style="display:inline-block;min-width:160px;min-height:44px;line-height:44px;padding:0 24px;'
+            'font-family:\'Segoe UI\',Arial,sans-serif;font-size:14px;font-weight:700;color:#F5F3FA;'
+            'text-decoration:none;text-align:center;">Open Dashboard</a>'
+            '</td></tr></table>'
+        )
+        text_parts.append(f"Open Dashboard: {dashboard_url}")
+
+    text_parts.append("")
+    text_parts.append("This is an automated security message from MFBAS. Please do not reply.")
+
+    body_content = "\n".join(rendered_blocks)
+    safe_title = _esc(title)
+    html_out = _EMAIL_SHELL_TEMPLATE.substitute(safe_title=safe_title, body_content=body_content)
+
+    # Clean blank lines in plain text
+    plain_text = re.sub(r"\n{3,}", "\n\n", "\n".join(text_parts)).strip()
+    return html_out, plain_text
+
+
+def build_register_email(user: dict) -> tuple[str, str, str]:
+    """Builds Subject, HTML, and Plain Text for Register Success notification (desktop or mobile otp_only)."""
+    username = str(user.get("username") or "User")
+    role = str(user.get("role") or "USER")
+    enrollment_status = str(user.get("enrollment_status") or "full")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+
+    subject = f"Welcome to MFBAS, {username}. Your profile is ready"
+    if enrollment_status == "otp_only":
+        blocks = [
+            {"type": "heading", "text": f"Welcome to MFBAS, {username}"},
+            {
+                "type": "paragraph",
+                "text": "Sign in with OTP ZEN. Add your Keystroke profile later from a desktop or laptop.",
+            },
+            {
+                "type": "info_rows",
+                "rows": [
+                    ("Username", username),
+                    ("Role", role),
+                    ("Access Mode", "OTP ZEN (Keystroke pending desktop)"),
+                    ("Registered At", timestamp_str),
+                ],
+            },
+            {"type": "button", "text": "Open Dashboard", "url": f"{Config.FRONTEND_URL}/auth/dashboard"},
+        ]
+    else:
+        band_summary = format_band_summary(user.get("tier"), user.get("band_start"), user.get("band_end"))
+        blocks = [
+            {"type": "heading", "text": f"Welcome to MFBAS, {username}"},
+            {"type": "paragraph", "text": "Your biometric authentication profile has been enrolled and secured."},
+            {"type": "badge", "label": "Locked Speed Band", "text": band_summary},
+            {
+                "type": "info_rows",
+                "rows": [
+                    ("Username", username),
+                    ("Role", role),
+                    ("Enrolled Band", band_summary),
+                    ("Registered At", timestamp_str),
+                ],
+            },
+            {"type": "button", "text": "Open Dashboard", "url": f"{Config.FRONTEND_URL}/auth/dashboard"},
+        ]
+    html_body, text_body = render_email(subject, blocks, include_about=True)
+    return subject, html_body, text_body
+
+
+def build_login_email(user: dict, ctx: dict | None = None) -> tuple[str, str, str]:
+    """
+    Builds Subject, HTML, and Plain Text for Login Success notification.
+    - Shows single 'Locked Band' row (no duplicate badge/row)
+    - Uses 'Verified by: Email OTP' for OTP ZEN (never claiming band verification)
+    - Displays device class ('Mobile' | 'Tablet' | 'Desktop') alongside browser
+    """
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    ua_raw = info.get("user_agent")
+    browser_os = parse_user_agent(ua_raw)
+    device_cls = info.get("device_class") or classify_device_from_headers(ua_raw, hint=None)
+    device_label = device_display_label(device_cls)
+    device_browser = f"{device_label} - {browser_os}"
+    ip_addr = str(info.get("ip") or "Unknown")
+
+    if user.get("enrollment_status") == "otp_only" or user.get("tier") == "OTP Only":
+        band_summary = "Not enrolled yet (Add on desktop)"
+    else:
+        band_summary = format_band_summary(user.get("tier"), info.get("band_start"), info.get("band_end"))
+
+    auth_method = str(info.get("auth_method") or "keystroke")
+    is_otp = auth_method == "otp_zen"
+    method_label = "OTP ZEN" if is_otp else "Keystroke Analysis"
+    verified_by = "Email OTP" if is_otp else "Keystroke Biometrics"
+    summary_text = (
+        "Your account passed MFBAS credential and Email OTP verification."
+        if is_otp
+        else "Your account passed MFBAS credential and keystroke biometric verification."
+    )
+    forgot_url = f"{Config.FRONTEND_URL}/auth/login?forgot=1"
+
+    subject = f"Welcome back, {username}. Login at {timestamp_str}"
+    blocks = [
+        {"type": "heading", "text": f"Welcome back, {username}"},
+        {"type": "paragraph", "text": summary_text},
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Login Time", timestamp_str),
+                ("Method", method_label),
+                ("Verified by", verified_by),
+                ("Device & Browser", device_browser),
+                ("IP Address", ip_addr),
+                ("Locked Band", band_summary),
+            ],
+        },
+        {"type": "security_note", "text": "Wasn't you? Reset your password now."},
+        {"type": "button", "text": "Reset Password", "url": forgot_url},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=True)
+    return subject, html_body, text_body
+
+
+def build_otp_email(user: dict, code: str, ctx: dict | None = None) -> tuple[str, str, str]:
+    """Builds Subject, HTML, and Plain Text for the OTP ZEN 5-digit verification email."""
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    ua_raw = info.get("user_agent")
+    browser_os = parse_user_agent(ua_raw)
+    device_cls = info.get("device_class") or classify_device_from_headers(ua_raw, hint=None)
+    device_browser = f"{device_display_label(device_cls)} - {browser_os}"
+    ip_addr = str(info.get("ip") or "Unknown")
+    ttl_minutes = max(1, int(Config.OTP_TTL_SECONDS // 60))
+
+    subject = "Your MFBAS verification code"
+    blocks = [
+        {"type": "heading", "text": f"Hi {username},"},
+        {"type": "otp_code", "caption": "OTP ZEN Verification Code", "code": code},
+        {
+            "type": "paragraph",
+            "text": f"This code expires in {ttl_minutes} minutes. Use it once. Never share it.",
+        },
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Request Time", timestamp_str),
+                ("Device & Browser", device_browser),
+                ("IP Address", ip_addr),
+            ],
+        },
+        {
+            "type": "security_note",
+            "text": "Did not request this? Ignore this email and reset your password.",
+        },
+        {"type": "button", "text": "Reset Password", "url": f"{Config.FRONTEND_URL}/auth/login?forgot=1"},
+    ]
+    html_body, text_body = render_email(
+        subject,
+        blocks,
+        include_about=False,
+        show_dashboard_button=False,
+    )
+    return subject, html_body, text_body
+
+
+def build_forgot_password_email(reset_url: str) -> tuple[str, str, str]:
+    """Restyles the existing forgot-password email using the shared MFBAS render_email template."""
+    subject = "MFBAS - Password Reset Request"
+    blocks = [
+        {"type": "heading", "text": "Reset your account password"},
+        {
+            "type": "paragraph",
+            "text": "We received a request to reset your MFBAS password. Click below to create a new password, then sign in with your keystroke rhythm.",
+        },
+        {"type": "button", "text": "Create new password", "url": reset_url},
+        {
+            "type": "security_note",
+            "text": f"This link expires in {Config.RESET_TOKEN_TTL_MINUTES} minutes and can only be used once. If you didn't request this, safely ignore it.",
+        },
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=False)
+    return subject, html_body, text_body
+
+
+def build_account_deleted_email(user: dict, ctx: dict | None = None) -> tuple[str, str, str]:
+    """Optional confirmation sent after account deletion completes cleanly."""
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    subject = f"MFBAS account deleted: {username}"
+    blocks = [
+        {"type": "heading", "text": f"Account deleted for {username}"},
+        {"type": "paragraph", "text": "Your MFBAS profile, encrypted keystroke template, audit logs, and login credentials have been permanently removed."},
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Account", username),
+                ("Deleted At", timestamp_str),
+                ("IP Address", str(info.get("ip") or "Unknown")),
+            ],
+        },
+        {"type": "security_note", "text": "If you did not perform this deletion, contact support immediately."},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=False)
+    return subject, html_body, text_body
+
+
+def build_keystroke_reset_email(user: dict, ctx: dict | None = None) -> tuple[str, str, str]:
+    """Optional confirmation sent after Dashboard 3-round keystroke reset completes."""
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    band_summary = format_band_summary(
+        info.get("tier") or user.get("tier"),
+        info.get("band_start"),
+        info.get("band_end"),
+    )
+    subject = f"MFBAS keystroke profile updated: {username}"
+    blocks = [
+        {"type": "heading", "text": f"Keystroke pattern updated for {username}"},
+        {"type": "paragraph", "text": "A fresh 3-round biometric enrollment updated your encrypted keystroke template and locked speed band."},
+        {"type": "badge", "label": "New Locked Band", "text": band_summary},
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Updated At", timestamp_str),
+                ("Enrolled Speed", f"{info.get('enrolled_wpm', '—')} WPM"),
+                ("IP Address", str(info.get("ip") or "Unknown")),
+            ],
+        },
+        {"type": "security_note", "text": "Wasn't you? Reset your password now."},
+        {"type": "button", "text": "Open Dashboard", "url": f"{Config.FRONTEND_URL}/auth/dashboard"},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=True)
+    return subject, html_body, text_body
+
+
+def build_password_changed_email(user: dict, ctx: dict | None = None) -> tuple[str, str, str]:
+    """Optional confirmation sent after password reset succeeds."""
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    subject = f"MFBAS password changed: {username}"
+    blocks = [
+        {"type": "heading", "text": f"Password changed for {username}"},
+        {"type": "paragraph", "text": "Your MFBAS password was updated and all prior sessions were signed out."},
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Account", username),
+                ("Changed At", timestamp_str),
+                ("IP Address", str(info.get("ip") or "Unknown")),
+            ],
+        },
+        {"type": "security_note", "text": "Wasn't you? Reset your password now."},
+        {"type": "button", "text": "Sign In", "url": f"{Config.FRONTEND_URL}/auth/login"},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=False)
+    return subject, html_body, text_body

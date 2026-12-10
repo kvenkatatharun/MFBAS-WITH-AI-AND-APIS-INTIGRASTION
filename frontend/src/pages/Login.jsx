@@ -1,8 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Eye, EyeOff, KeyRound, LogIn, Mail, Sparkles, X } from 'lucide-react';
+import GatewaySwitch from '../components/GatewaySwitch';
 import GlassCard from '../components/GlassCard';
 import KeystrokePhraseBox from '../components/KeystrokePhraseBox';
+import OtpZenPanel from '../components/OtpZenPanel';
 import {
   getAllowedLoginRange,
   lookupKnownTier,
@@ -39,12 +42,17 @@ export default function Login() {
   const navigate = useNavigate();
   const { setUser } = useAuth();
   const { showToast } = useToast();
+  const reduced = useReducedMotion();
 
+  const [gateway, setGateway] = useState('keystroke');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [consecutivePatternFailures, setConsecutivePatternFailures] = useState(0);
+  const [keystrokeShake, setKeystrokeShake] = useState(0);
+  const [measuredHeight, setMeasuredHeight] = useState('auto');
+  const heightContentRef = useRef(null);
 
   // Forgot password glass modal state
   const [forgotOpen, setForgotOpen] = useState(false);
@@ -58,6 +66,23 @@ export default function Login() {
     targetTierName: knownTier,
     requireMfbasPass: true,
   });
+
+  // Smoothly animate container height when switching between Keystroke and OTP ZEN without layout thrash
+  useLayoutEffect(() => {
+    const el = heightContentRef.current;
+    if (!el || reduced) {
+      setMeasuredHeight('auto');
+      return undefined;
+    }
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const next = Math.ceil(entry.contentRect.height);
+        if (next > 0) setMeasuredHeight(next);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [gateway, reduced]);
 
   const handleIdentifierChange = (val) => {
     setIdentifier(val);
@@ -90,6 +115,7 @@ export default function Login() {
       navigate('/auth/dashboard');
     } catch (err) {
       setSubmitting(false);
+      setKeystrokeShake((c) => c + 1);
       const friendlyMsg = err.message || FRIENDLY_FALLBACKS[err.code] || 'Verification failed.';
       showToast(friendlyMsg, 'error');
 
@@ -135,8 +161,9 @@ export default function Login() {
 
   return (
     <>
-      <GlassCard variant="strong" hoverScale={1.04} maxTilt={3} className="p-5 sm:p-8">
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-2">
+      <GlassCard variant="strong" hoverScale={1.04} maxTilt={5} className="glass-sheen-host p-5 sm:p-8">
+        <span className="glass-sheen-bar" aria-hidden="true" />
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
           <div>
             <span className="glass-pill mb-2 inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-medium tracking-[0.12em] text-[#B9A7E8] uppercase">
               <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
@@ -147,111 +174,160 @@ export default function Login() {
             </h1>
           </div>
 
-          {bandChipText && (
+          {bandChipText && gateway === 'keystroke' && (
             <span className="glass-pill px-3 py-1 text-[11px] font-medium text-[#DCD3FA]">
               {bandChipText} WPM
             </span>
           )}
         </div>
 
-        <form onSubmit={handleLogin} className="space-y-4">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label
-                htmlFor="login-identifier"
-                className="mb-1.5 block text-xs font-medium text-[#B9A7E8]"
-              >
-                Username or Email
-              </label>
-              <input
-                id="login-identifier"
-                type="text"
-                required
-                maxLength={120}
-                value={identifier}
-                onChange={(e) => handleIdentifierChange(e.target.value)}
-                placeholder="username or email"
-                className="w-full rounded-xl border border-white/15 bg-[#07050D]/65 px-3.5 py-2.5 text-sm text-[#F5F3FA] placeholder:text-[#B9A7E8]/40 focus:border-[#B9A7E8]/60 focus:outline-none"
-              />
-            </div>
+        {/* Dual Gateway Segmented Switch */}
+        <div className="mb-5">
+          <GatewaySwitch gateway={gateway} onChange={setGateway} />
+        </div>
 
-            <div>
-              <label
-                htmlFor="login-password"
-                className="mb-1.5 block text-xs font-medium text-[#B9A7E8]"
-              >
-                Password
-              </label>
-              <div className="relative">
-                <input
-                  id="login-password"
-                  type={showPassword ? 'text' : 'password'}
-                  required
-                  maxLength={128}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Your account password"
-                  className="w-full rounded-xl border border-white/15 bg-[#07050D]/65 px-3.5 py-2.5 pr-11 text-sm text-[#F5F3FA] placeholder:text-[#B9A7E8]/40 focus:border-[#B9A7E8]/60 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  onClick={() => setShowPassword((s) => !s)}
-                  className="absolute inset-y-0 right-2 flex items-center px-2 text-[#B9A7E8]/80 hover:text-[#F5F3FA]"
+        {/* Smooth measured height wrapper + directional cross-slide between gateways */}
+        <motion.div
+          animate={reduced || measuredHeight === 'auto' ? undefined : { height: measuredHeight }}
+          transition={{ duration: 0.36, ease: [0.16, 1, 0.3, 1] }}
+          className="overflow-hidden"
+        >
+          <div ref={heightContentRef}>
+            <AnimatePresence mode="wait" initial={false}>
+              {gateway === 'keystroke' ? (
+                <motion.form
+                  key="gateway-keystroke"
+                  initial={reduced ? { opacity: 0 } : { opacity: 0, x: -32 }}
+                  animate={reduced ? { opacity: 1 } : { opacity: 1, x: 0 }}
+                  exit={reduced ? { opacity: 0 } : { opacity: 0, x: -32 }}
+                  transition={{ duration: reduced ? 0.18 : 0.34, ease: [0.16, 1, 0.3, 1] }}
+                  onSubmit={handleLogin}
+                  className={`space-y-4 ${keystrokeShake > 0 ? 'auth-shake' : ''}`}
+                  style={{ willChange: reduced ? 'opacity' : 'transform, opacity' }}
                 >
-                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
-              </div>
-            </div>
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="login-identifier"
+                        className="mb-1.5 block text-xs font-medium text-[#B9A7E8]"
+                      >
+                        Username or Email
+                      </label>
+                      <input
+                        id="login-identifier"
+                        type="text"
+                        required
+                        maxLength={120}
+                        value={identifier}
+                        onChange={(e) => handleIdentifierChange(e.target.value)}
+                        placeholder="username or email"
+                        className="w-full rounded-xl border border-white/15 bg-[#07050D]/65 px-3.5 py-2.5 text-sm text-[#F5F3FA] placeholder:text-[#B9A7E8]/40 focus:border-[#B9A7E8]/60 focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="login-password"
+                        className="mb-1.5 block text-xs font-medium text-[#B9A7E8]"
+                      >
+                        Password
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="login-password"
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          maxLength={128}
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="Your account password"
+                          className="w-full rounded-xl border border-white/15 bg-[#07050D]/65 px-3.5 py-2.5 pr-11 text-sm text-[#F5F3FA] placeholder:text-[#B9A7E8]/40 focus:border-[#B9A7E8]/60 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          aria-label={showPassword ? 'Hide password' : 'Show password'}
+                          onClick={() => setShowPassword((s) => !s)}
+                          className="absolute inset-y-0 right-2 flex items-center px-2 text-[#B9A7E8]/80 hover:text-[#F5F3FA]"
+                        >
+                          {showPassword ? (
+                            <EyeOff className="h-4 w-4" />
+                          ) : (
+                            <Eye className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <KeystrokePhraseBox
+                    idPrefix="login"
+                    title="Type the enrollment phrase at your natural pace:"
+                    targetTierName={knownTier}
+                    requireMfbasPass
+                    keystroke={keystroke}
+                    disabled={submitting}
+                  />
+
+                  {/* Rhythm Tip after 3 consecutive pattern mismatches */}
+                  {consecutivePatternFailures >= 3 && (
+                    <div className="glass-tile flex items-center gap-2.5 border-[#B9A7E8]/45 px-3.5 py-2.5 text-xs text-[#DCD3FA]">
+                      <Sparkles className="h-4 w-4 shrink-0 text-[#B9A7E8]" aria-hidden="true" />
+                      <span>Type naturally, do not rush or slow down on purpose.</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                    <button
+                      type="submit"
+                      data-cursor="Click"
+                      disabled={submitting}
+                      className="glass-pill inline-flex items-center justify-center gap-2 border-[#B9A7E8]/50 bg-[#6B4FBB]/55 px-7 py-3 font-heading text-xs font-semibold tracking-[0.1em] text-[#F5F3FA] uppercase disabled:opacity-50"
+                    >
+                      <LogIn className="h-4 w-4" aria-hidden="true" />
+                      <span>{submitting ? 'Verifying...' : 'LOGIN'}</span>
+                    </button>
+
+                    <div className="flex items-center gap-4 text-xs">
+                      <button
+                        type="button"
+                        data-cursor="Click"
+                        onClick={() => setForgotOpen(true)}
+                        className="font-medium text-[#B9A7E8] hover:text-[#F5F3FA]"
+                      >
+                        Forgot password?
+                      </button>
+                      <Link
+                        to="/auth/register"
+                        data-cursor="Click"
+                        className="font-medium text-[#F5F3FA] hover:text-[#B9A7E8]"
+                      >
+                        Create account
+                      </Link>
+                    </div>
+                  </div>
+                </motion.form>
+              ) : (
+                <motion.div
+                  key="gateway-otp-zen"
+                  initial={reduced ? { opacity: 0 } : { opacity: 0, x: 32 }}
+                  animate={reduced ? { opacity: 1 } : { opacity: 1, x: 0 }}
+                  exit={reduced ? { opacity: 0 } : { opacity: 0, x: 32 }}
+                  transition={{ duration: reduced ? 0.18 : 0.34, ease: [0.16, 1, 0.3, 1] }}
+                  style={{ willChange: reduced ? 'opacity' : 'transform, opacity' }}
+                >
+                  <OtpZenPanel
+                    identifier={identifier}
+                    password={password}
+                    onIdentifierChange={handleIdentifierChange}
+                    onPasswordChange={setPassword}
+                    onOpenForgot={() => setForgotOpen(true)}
+                    onSwitchToKeystroke={() => setGateway('keystroke')}
+                  />
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
-
-          <KeystrokePhraseBox
-            idPrefix="login"
-            title="Type the enrollment phrase at your natural pace:"
-            targetTierName={knownTier}
-            requireMfbasPass
-            keystroke={keystroke}
-            disabled={submitting}
-          />
-
-          {/* Rhythm Tip after 3 consecutive pattern mismatches */}
-          {consecutivePatternFailures >= 3 && (
-            <div className="glass-tile flex items-center gap-2.5 border-[#B9A7E8]/45 px-3.5 py-2.5 text-xs text-[#DCD3FA]">
-              <Sparkles className="h-4 w-4 shrink-0 text-[#B9A7E8]" aria-hidden="true" />
-              <span>Type naturally, do not rush or slow down on purpose.</span>
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-            <button
-              type="submit"
-              data-cursor="Click"
-              disabled={submitting}
-              className="glass-pill inline-flex items-center justify-center gap-2 border-[#B9A7E8]/50 bg-[#6B4FBB]/55 px-7 py-3 font-heading text-xs font-semibold tracking-[0.1em] text-[#F5F3FA] uppercase disabled:opacity-50"
-            >
-              <LogIn className="h-4 w-4" aria-hidden="true" />
-              <span>{submitting ? 'Verifying...' : 'LOGIN'}</span>
-            </button>
-
-            <div className="flex items-center gap-4 text-xs">
-              <button
-                type="button"
-                data-cursor="Click"
-                onClick={() => setForgotOpen(true)}
-                className="font-medium text-[#B9A7E8] hover:text-[#F5F3FA]"
-              >
-                Forgot password?
-              </button>
-              <Link
-                to="/auth/register"
-                data-cursor="Click"
-                className="font-medium text-[#F5F3FA] hover:text-[#B9A7E8]"
-              >
-                Create account
-              </Link>
-            </div>
-          </div>
-        </form>
+        </motion.div>
       </GlassCard>
 
       {/* Forgot Password Gmail Glass Modal */}

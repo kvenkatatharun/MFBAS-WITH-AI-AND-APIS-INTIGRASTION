@@ -41,6 +41,7 @@ from services.crypto import (
     validate_password_strength,
     verify_signed_challenge,
 )
+from services.device import classify_device, format_attempt_reason, is_keystroke_capable
 from services.keystroke import (
     build_median_template,
     compute_sample_hash,
@@ -50,6 +51,11 @@ from services.keystroke import (
     validate_raw_events,
 )
 from services.mailer import send_password_reset_email
+from services.notify import (
+    send_login_email,
+    send_password_changed_email,
+    send_register_email,
+)
 from services.supabase_client import (
     classify_supabase_error,
     get_admin_client,
@@ -184,9 +190,10 @@ def _record_and_fail(
     code: str,
     message: str,
     append_remaining: bool = True,
+    device_class: str = "desktop",
 ):
-    """Records failure reason code, computes remaining attempts, and locks out on 8th failure."""
-    _record_attempt(admin, user_id, ip, False, code)
+    """Records failure reason code + device class, computes remaining attempts, and locks out on 8th failure."""
+    _record_attempt(admin, user_id, ip, False, format_attempt_reason(code, device_class))
     fails = _count_recent_failures(admin, user_id, ip)
     remaining = max(0, Config.MAX_FAILED_ATTEMPTS - fails)
 
@@ -229,7 +236,8 @@ class RegisterSchema(BaseModel):
     wpm: float | None = Field(None, ge=0, le=350)
     events: list[KeyEventSchema] | None = None
     samples: list[SampleSchema] | None = None
-    challengeNonce: str = Field(..., min_length=10, max_length=256)
+    challengeNonce: str | None = Field(None, min_length=10, max_length=256)
+    otpOnly: bool = False
 
 
 class LoginSchema(BaseModel):
@@ -371,16 +379,48 @@ def register():
             "Password must be at least 8 characters and include uppercase, lowercase, and a number.",
         )
 
-    if not consume_challenge_nonce(data.challengeNonce):
-        return _error(400, "INVALID_CHALLENGE", "Typing challenge expired or already used. Please retry.")
+    device_class = classify_device(request)
+    is_desktop = device_class == "desktop"
+    has_keystrokes = bool(data.samples or data.events)
 
-    ok, enroll_res = validate_and_enroll_samples(data.samples, data.phrase, data.events)
-    if not ok:
-        return enroll_res
+    # Server-side enforcement: mobile & tablet cannot enroll keystrokes
+    if not is_desktop:
+        if has_keystrokes:
+            return _error(
+                403,
+                "KEYSTROKE_DESKTOP_ONLY",
+                "Keystroke enrollment requires a desktop or laptop keyboard. Register in OTP ZEN mode or switch to a computer.",
+            )
+        if not Config.ALLOW_MOBILE_REGISTER:
+            return _error(
+                403,
+                "KEYSTROKE_DESKTOP_ONLY",
+                "Please register on a desktop or laptop.",
+            )
 
-    enrolled_wpm = enroll_res["enrolled_wpm"]
-    tier_name = enroll_res["tier"]
-    template = enroll_res["template"]
+    mobile_otp_only = (not is_desktop) or bool(data.otpOnly and Config.ALLOW_MOBILE_REGISTER and not has_keystrokes)
+
+    if not mobile_otp_only:
+        if not data.challengeNonce or not consume_challenge_nonce(data.challengeNonce):
+            return _error(400, "INVALID_CHALLENGE", "Typing challenge expired or already used. Please retry.")
+
+        ok, enroll_res = validate_and_enroll_samples(data.samples, data.phrase, data.events)
+        if not ok:
+            return enroll_res
+
+        enrolled_wpm = enroll_res["enrolled_wpm"]
+        tier_name = enroll_res["tier"]
+        template = enroll_res["template"]
+        band_start_val = enroll_res["band_start"]
+        band_end_val = enroll_res["band_end"]
+        enrollment_status = "full"
+    else:
+        enrolled_wpm = 0.0
+        tier_name = "OTP Only"
+        template = None
+        band_start_val = None
+        band_end_val = None
+        enrollment_status = "otp_only"
 
     admin = get_admin_client()
 
@@ -414,8 +454,6 @@ def register():
             return _error(409, "ACCOUNT_EXISTS", "Unable to register this account.")
         return _error(502, "AUTH_PROVIDER_ERROR", "Supabase Auth could not create user account.")
 
-    nonce_bytes, cipher_bytes = encrypt_template(template, Config.KEYSTROKE_ENC_KEY)
-
     try:
         admin.table("profiles").insert(
             {
@@ -424,18 +462,21 @@ def register():
                 "email": email,
                 "role": data.role,
                 "tier": tier_name,
-                "tier_locked": True,
+                "tier_locked": not mobile_otp_only,
+                "enrollment_status": enrollment_status,
             }
         ).execute()
 
-        admin.table("keystroke_templates").insert(
-            {
-                "user_id": user_id,
-                "nonce": encode_pg_bytea(nonce_bytes),
-                "ciphertext": encode_pg_bytea(cipher_bytes),
-                "enrolled_wpm": round(enrolled_wpm, 2),
-            }
-        ).execute()
+        if template is not None:
+            nonce_bytes, cipher_bytes = encrypt_template(template, Config.KEYSTROKE_ENC_KEY)
+            admin.table("keystroke_templates").insert(
+                {
+                    "user_id": user_id,
+                    "nonce": encode_pg_bytea(nonce_bytes),
+                    "ciphertext": encode_pg_bytea(cipher_bytes),
+                    "enrolled_wpm": round(enrolled_wpm, 2),
+                }
+            ).execute()
     except Exception as exc:
         current_app.logger.error(f"profile_template_insert_failed: {type(exc).__name__}")
         try:
@@ -452,16 +493,36 @@ def register():
         return _error(status, code, msg)
 
     current_app.logger.info("user_registered")
+    # Non-blocking background welcome email after profile & template are committed
+    send_register_email(
+        {
+            "id": user_id,
+            "username": username,
+            "email": email,
+            "role": data.role,
+            "tier": tier_name,
+            "enrollment_status": enrollment_status,
+            "band_start": band_start_val,
+            "band_end": band_end_val,
+        }
+    )
+
+    msg_out = (
+        "Profile created in OTP ZEN mode. Add your Keystroke profile later from a desktop or laptop."
+        if mobile_otp_only
+        else f"Profile created. Band: {tier_name} ({round(enrolled_wpm, 1)} WPM)"
+    )
 
     return (
         jsonify(
             {
-                "message": f"Profile created. Band: {tier_name} ({round(enrolled_wpm, 1)} WPM)",
+                "message": msg_out,
                 "tier": tier_name,
+                "enrollmentStatus": enrollment_status,
                 "enrolledWpm": round(enrolled_wpm, 1),
                 "wpm": round(enrolled_wpm, 1),
-                "bandStart": enroll_res["band_start"],
-                "bandEnd": enroll_res["band_end"],
+                "bandStart": band_start_val,
+                "bandEnd": band_end_val,
             }
         ),
         201,
@@ -471,6 +532,15 @@ def register():
 @auth_bp.post("/login")
 @limiter.limit("40 per 15 minutes")
 def login():
+    device_class = classify_device(request)
+    # Enforce desktop/laptop-only policy immediately before parsing keystrokes or challenges
+    if not is_keystroke_capable(request):
+        return _error(
+            403,
+            "KEYSTROKE_DESKTOP_ONLY",
+            "For full MFBAS features, including Keystroke Analysis, open MFBAS on a desktop or laptop. Phones and tablets sign in with OTP ZEN.",
+        )
+
     body = request.get_json(silent=True) or {}
     try:
         data = LoginSchema(**body)
@@ -486,7 +556,7 @@ def login():
 
     try:
         query = admin.table("profiles").select(
-            "id,username,email,role,tier,tier_locked,session_version,last_login_at,created_at"
+            "id,username,email,role,tier,tier_locked,enrollment_status,session_version,last_login_at,created_at"
         )
         if "@" in identifier:
             res = query.eq("email", identifier.lower()).limit(1).execute()
@@ -520,6 +590,20 @@ def login():
             401,
             "INVALID_CREDENTIALS",
             "Invalid credentials.",
+            device_class=device_class,
+        )
+
+    # Accounts enrolled on mobile without a keystroke template must use OTP ZEN or enroll from desktop
+    if (profile.get("enrollment_status") or "full") == "otp_only":
+        return _record_and_fail(
+            admin,
+            user_id,
+            ip,
+            403,
+            "KEYSTROKE_DESKTOP_ONLY",
+            "Use OTP ZEN, or add your Keystroke profile from a desktop",
+            append_remaining=False,
+            device_class=device_class,
         )
 
     # 3. Phrase not exact
@@ -593,7 +677,16 @@ def login():
 
     tpl_row = (tpl_res.data or [None])[0]
     if not tpl_row:
-        return _error(403, "PATTERN_MISMATCH", "No enrolled keystroke template found.")
+        return _record_and_fail(
+            admin,
+            user_id,
+            ip,
+            403,
+            "KEYSTROKE_DESKTOP_ONLY",
+            "Use OTP ZEN, or add your Keystroke profile from a desktop",
+            append_remaining=False,
+            device_class=device_class,
+        )
 
     try:
         template = decrypt_template(
@@ -633,7 +726,7 @@ def login():
         )
 
     # 9. Pass -> adapt template (0.85 * old + 0.15 * cur), re-encrypt with fresh nonce, never alter band/enrolled_wpm
-    _record_attempt(admin, user_id, ip, True, "VERIFIED")
+    _record_attempt(admin, user_id, ip, True, format_attempt_reason("VERIFIED", device_class))
     now_iso = datetime.now(timezone.utc).isoformat()
 
     adapted_tpl = update_template_ema(
@@ -673,16 +766,20 @@ def login():
                     "role": profile["role"],
                     "tier": profile["tier"],
                     "tier_locked": profile["tier_locked"],
+                    "enrollmentStatus": profile.get("enrollment_status") or "full",
                     "enrolledWpm": round(enrolled_wpm_val, 1),
                     "bandStart": int(band_start),
                     "bandEnd": None if math.isinf(band_end) else int(band_end),
                     "last_login_at": profile["last_login_at"],
+                    "authMethod": "keystroke",
                 },
             }
         ),
         200,
     )
     _set_session_cookies(resp, session_jwt, csrf_token)
+    # Non-blocking background login notification (throttled per user every 60s)
+    send_login_email(profile, {"ip": ip, "user_agent": request.headers.get("User-Agent", ""), "device_class": device_class, "band_start": int(band_start), "band_end": None if math.isinf(band_end) else int(band_end), "auth_method": "keystroke"})
     return resp
 
 
@@ -702,7 +799,13 @@ def logout():
 @auth_required(require_csrf=False)
 def me():
     user = g.current_user
-    band_start, band_end = get_band_bounds_by_name(user["tier"])
+    enrollment_status = user.get("enrollment_status") or "full"
+    if enrollment_status == "otp_only" or user.get("tier") == "OTP Only":
+        band_start_val, band_end_val = None, None
+    else:
+        band_start, band_end = get_band_bounds_by_name(user["tier"])
+        band_start_val = int(band_start)
+        band_end_val = None if math.isinf(band_end) else int(band_end)
     return (
         jsonify(
             {
@@ -714,9 +817,11 @@ def me():
                     "role": user["role"],
                     "tier": user["tier"],
                     "tier_locked": user["tier_locked"],
-                    "bandStart": int(band_start),
-                    "bandEnd": None if math.isinf(band_end) else int(band_end),
+                    "enrollmentStatus": enrollment_status,
+                    "bandStart": band_start_val,
+                    "bandEnd": band_end_val,
                     "last_login_at": user["last_login_at"],
+                    "authMethod": getattr(g, "auth_method", "keystroke"),
                 },
             }
         ),
@@ -814,12 +919,14 @@ def reset_password():
     now_iso = datetime.now(timezone.utc).isoformat()
     admin.table("password_resets").update({"used_at": now_iso}).eq("id", row["id"]).execute()
 
-    prof_res = admin.table("profiles").select("session_version").eq("id", user_id).limit(1).execute()
+    prof_res = admin.table("profiles").select("username,email,session_version").eq("id", user_id).limit(1).execute()
     prof = (prof_res.data or [None])[0]
     if prof:
         admin.table("profiles").update(
             {"session_version": int(prof.get("session_version", 1)) + 1}
         ).eq("id", user_id).execute()
+        # Non-blocking background password-changed confirmation
+        send_password_changed_email(prof, {"ip": _client_ip(), "user_agent": request.headers.get("User-Agent", "")})
 
     resp = make_response(
         jsonify({"message": "Password updated. Sign in with your new password and keystroke rhythm."}),

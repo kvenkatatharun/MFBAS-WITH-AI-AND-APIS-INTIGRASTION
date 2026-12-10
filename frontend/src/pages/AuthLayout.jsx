@@ -1,6 +1,7 @@
-import { Suspense, lazy } from 'react';
-import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { Suspense, lazy, useCallback, useState } from 'react';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { ArrowLeft, LayoutDashboard, Lock, LogIn, Shield, UserPlus } from 'lucide-react';
+import AuthTransition from '../components/AuthTransition';
 import { WebGLFallbackBackground } from '../components/CanvasErrorBoundary';
 import CustomCursor from '../components/CustomCursor';
 import { useAuth } from '../context/AuthContext';
@@ -23,8 +24,19 @@ export default function AuthLayout() {
   const location = useLocation();
   const { isTouch, prefersReducedMotion } = useIsMobile();
   const mouseRef = useMouse({ disabled: isTouch || prefersReducedMotion });
+  const [sceneDrift, setSceneDrift] = useState(0);
   // Unmount R3F Canvas on /auth/dashboard so zero WebGL loop runs inside Dashboard or during leave
   const showAuthCanvas = !location.pathname.includes('/dashboard');
+
+  const activeNavIndex = location.pathname.includes('/dashboard')
+    ? 2
+    : location.pathname.includes('/login')
+      ? 1
+      : 0;
+
+  const handleRouteTransition = useCallback(() => {
+    setSceneDrift((n) => n + 1);
+  }, []);
 
   const handleDashboardClick = (event) => {
     if (!isAuthenticated) {
@@ -36,17 +48,15 @@ export default function AuthLayout() {
   };
 
   const navLinkClass = ({ isActive }) =>
-    `flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs font-semibold tracking-wide transition-colors sm:text-sm ${
-      isActive
-        ? 'glass-pill border-[#B9A7E8]/60 bg-[#6B4FBB]/45 text-[#F5F3FA]'
-        : 'text-[#B9A7E8]/80 hover:bg-white/10 hover:text-[#F5F3FA]'
+    `group relative z-10 flex h-11 items-center gap-2.5 rounded-xl px-3.5 text-xs font-semibold tracking-wide transition-colors sm:text-sm ${
+      isActive ? 'text-[#F5F3FA]' : 'text-[#B9A7E8]/80 hover:text-[#F5F3FA]'
     }`;
 
   return (
     <div className="relative min-h-screen bg-[#07050D] text-[#F5F3FA]">
       {showAuthCanvas ? (
         <Suspense fallback={<WebGLFallbackBackground />}>
-          <AuthScene3D mouseRef={mouseRef} />
+          <AuthScene3D mouseRef={mouseRef} transitionImpulse={sceneDrift} />
         </Suspense>
       ) : (
         <WebGLFallbackBackground />
@@ -84,14 +94,29 @@ export default function AuthLayout() {
               </div>
             </div>
 
-            <nav className="flex flex-col gap-2">
+            <nav className="relative flex flex-col gap-2">
+              {/* Sliding glass active highlight pill (pure GPU translate3d) */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute top-0 right-0 left-0 h-11 rounded-xl border border-[#B9A7E8]/55 bg-gradient-to-br from-[#6B4FBB]/45 to-[#2A1B4E]/75 shadow-[0_6px_18px_rgba(107,79,187,0.28)] transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]"
+                style={{
+                  transform: `translate3d(0, ${activeNavIndex * 52}px, 0)`,
+                }}
+              />
+
               <NavLink to="/auth/register" data-cursor="Click" className={navLinkClass}>
-                <UserPlus className="h-4 w-4" aria-hidden="true" />
+                <UserPlus
+                  className="h-4 w-4 transition-transform duration-150 group-hover:-translate-y-0.5"
+                  aria-hidden="true"
+                />
                 <span>Register</span>
               </NavLink>
 
               <NavLink to="/auth/login" data-cursor="Click" className={navLinkClass}>
-                <LogIn className="h-4 w-4" aria-hidden="true" />
+                <LogIn
+                  className="h-4 w-4 transition-transform duration-150 group-hover:-translate-y-0.5"
+                  aria-hidden="true"
+                />
                 <span>Login</span>
               </NavLink>
 
@@ -102,9 +127,15 @@ export default function AuthLayout() {
                 className={navLinkClass}
               >
                 {isAuthenticated ? (
-                  <LayoutDashboard className="h-4 w-4" aria-hidden="true" />
+                  <LayoutDashboard
+                    className="h-4 w-4 transition-transform duration-150 group-hover:-translate-y-0.5"
+                    aria-hidden="true"
+                  />
                 ) : (
-                  <Lock className="h-4 w-4 text-[#C4738E]" aria-hidden="true" />
+                  <Lock
+                    className="h-4 w-4 text-[#C4738E] transition-transform duration-150 group-hover:-translate-y-0.5"
+                    aria-hidden="true"
+                  />
                 )}
                 <span>Dashboard</span>
                 {!isAuthenticated && (
@@ -122,7 +153,7 @@ export default function AuthLayout() {
                 Signed in as <strong className="text-[#F5F3FA]">{user?.username}</strong>
               </span>
             ) : (
-              <span>Session locked until keystroke pattern passes.</span>
+              <span>Session locked until Keystroke or OTP ZEN passes.</span>
             )}
           </div>
         </aside>
@@ -141,57 +172,67 @@ export default function AuthLayout() {
           </span>
         </div>
 
-        {/* Active Auth Page Outlet */}
+        {/* Active Auth Page Outlet (direction-aware 3D slide & crossfade) */}
         <main className="perspective-stage flex-1">
-          <Outlet />
+          <AuthTransition onRouteTransition={handleRouteTransition} />
         </main>
       </div>
 
-      {/* Mobile Bottom Glass Tab Bar */}
+      {/* Mobile Bottom Glass Tab Bar with Sliding Highlight Pill */}
       <nav
         aria-label="Mobile auth tabs"
-        className="glass glass-strong fixed inset-x-3 bottom-3 z-40 flex items-center justify-around rounded-2xl p-2 md:hidden"
+        className="glass glass-strong fixed inset-x-3 bottom-3 z-40 rounded-2xl p-2 md:hidden"
       >
-        <NavLink
-          to="/auth/register"
-          className={({ isActive }) =>
-            `flex flex-1 flex-col items-center gap-1 rounded-xl py-1.5 text-[11px] font-medium ${
-              isActive ? 'bg-[#6B4FBB]/40 text-[#F5F3FA]' : 'text-[#B9A7E8]/75'
-            }`
-          }
-        >
-          <UserPlus className="h-4 w-4" aria-hidden="true" />
-          <span>Register</span>
-        </NavLink>
+        <div className="relative grid grid-cols-3 items-center">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 bottom-0 left-0 w-1/3 rounded-xl border border-[#B9A7E8]/45 bg-[#6B4FBB]/45 transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]"
+            style={{
+              transform: `translate3d(${activeNavIndex * 100}%, 0, 0)`,
+            }}
+          />
 
-        <NavLink
-          to="/auth/login"
-          className={({ isActive }) =>
-            `flex flex-1 flex-col items-center gap-1 rounded-xl py-1.5 text-[11px] font-medium ${
-              isActive ? 'bg-[#6B4FBB]/40 text-[#F5F3FA]' : 'text-[#B9A7E8]/75'
-            }`
-          }
-        >
-          <LogIn className="h-4 w-4" aria-hidden="true" />
-          <span>Login</span>
-        </NavLink>
+          <NavLink
+            to="/auth/register"
+            className={({ isActive }) =>
+              `relative z-10 flex flex-col items-center gap-1 rounded-xl py-1.5 text-[11px] font-medium transition-colors ${
+                isActive ? 'text-[#F5F3FA]' : 'text-[#B9A7E8]/75'
+              }`
+            }
+          >
+            <UserPlus className="h-4 w-4" aria-hidden="true" />
+            <span>Register</span>
+          </NavLink>
 
-        <NavLink
-          to="/auth/dashboard"
-          onClick={handleDashboardClick}
-          className={({ isActive }) =>
-            `flex flex-1 flex-col items-center gap-1 rounded-xl py-1.5 text-[11px] font-medium ${
-              isActive ? 'bg-[#6B4FBB]/40 text-[#F5F3FA]' : 'text-[#B9A7E8]/75'
-            }`
-          }
-        >
-          {isAuthenticated ? (
-            <LayoutDashboard className="h-4 w-4" aria-hidden="true" />
-          ) : (
-            <Lock className="h-4 w-4 text-[#C4738E]" aria-hidden="true" />
-          )}
-          <span>Dashboard</span>
-        </NavLink>
+          <NavLink
+            to="/auth/login"
+            className={({ isActive }) =>
+              `relative z-10 flex flex-col items-center gap-1 rounded-xl py-1.5 text-[11px] font-medium transition-colors ${
+                isActive ? 'text-[#F5F3FA]' : 'text-[#B9A7E8]/75'
+              }`
+            }
+          >
+            <LogIn className="h-4 w-4" aria-hidden="true" />
+            <span>Login</span>
+          </NavLink>
+
+          <NavLink
+            to="/auth/dashboard"
+            onClick={handleDashboardClick}
+            className={({ isActive }) =>
+              `relative z-10 flex flex-col items-center gap-1 rounded-xl py-1.5 text-[11px] font-medium transition-colors ${
+                isActive ? 'text-[#F5F3FA]' : 'text-[#B9A7E8]/75'
+              }`
+            }
+          >
+            {isAuthenticated ? (
+              <LayoutDashboard className="h-4 w-4" aria-hidden="true" />
+            ) : (
+              <Lock className="h-4 w-4 text-[#C4738E]" aria-hidden="true" />
+            )}
+            <span>Dashboard</span>
+          </NavLink>
+        </div>
       </nav>
     </div>
   );

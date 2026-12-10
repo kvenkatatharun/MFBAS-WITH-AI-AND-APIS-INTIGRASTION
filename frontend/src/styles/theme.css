@@ -242,8 +242,110 @@ body.glass-focus-active
   .glass::before,
   .glass::after,
   .glass-pill,
-  .glass-key {
+  .glass-key,
+  .auth-shake,
+  .otp-pulse,
+  .glass-sheen-bar {
     animation: none !important;
     transition: none !important;
   }
+}
+
+/* ==========================================================================
+   GPU-Only OTP Feedback, Light-Sheen Hover Pass & Segmented Digit Styling
+   (Transform + Opacity only; NO backdrop-filter on small elements)
+   ========================================================================== */
+
+@keyframes authShakeX {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  20% {
+    transform: translate3d(-8px, 0, 0);
+  }
+  40% {
+    transform: translate3d(8px, 0, 0);
+  }
+  60% {
+    transform: translate3d(-5px, 0, 0);
+  }
+  80% {
+    transform: translate3d(5px, 0, 0);
+  }
+}
+
+.auth-shake {
+  animation: authShakeX 300ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+@keyframes otpSuccessPulse {
+  0% {
+    transform: scale(1) translate3d(0, 0, 0);
+    opacity: 0.92;
+  }
+  50% {
+    transform: scale(1.03) translate3d(0, -2px, 0);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1) translate3d(0, 0, 0);
+    opacity: 1;
+  }
+}
+
+.otp-pulse {
+  animation: otpSuccessPulse 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.glass-sheen-host {
+  overflow: hidden;
+}
+
+.glass-sheen-bar {
+  position: absolute;
+  inset: -40% auto -40% -50%;
+  width: 45%;
+  pointer-events: none;
+  background: linear-gradient(
+    110deg,
+    rgba(245, 243, 250, 0) 0%,
+    rgba(185, 167, 232, 0.14) 50%,
+    rgba(245, 243, 250, 0) 100%
+  );
+  transform: translate3d(-120%, 0, 0) rotate(12deg);
+  opacity: 0;
+  transition: transform 680ms cubic-bezier(0.22, 1, 0.36, 1), opacity 320ms ease;
+  z-index: 1;
+}
+
+.glass-sheen-host:hover .glass-sheen-bar {
+  transform: translate3d(380%, 0, 0) rotate(12deg);
+  opacity: 1;
+}
+
+/* Segmented digit box without backdrop-filter (keeps <= 6 blurred panels) */
+.otp-digit-box {
+  background: linear-gradient(
+    160deg,
+    rgba(42, 27, 78, 0.64),
+    rgba(18, 12, 34, 0.88)
+  );
+  border: 1px solid rgba(185, 167, 232, 0.28);
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.14),
+    0 4px 12px rgba(7, 5, 13, 0.45);
+  transition:
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.otp-digit-box:focus {
+  outline: none;
+  transform: translate3d(0, -2px, 0) scale(1.03);
+  border-color: rgba(185, 167, 232, 0.78);
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.24),
+    0 0 0 2px rgba(107, 79, 187, 0.38);
 }

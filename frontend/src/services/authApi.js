@@ -69,6 +69,8 @@ async function apiRequest(path, { method = 'GET', body, csrf = false, signal } =
       message: data.message || 'Authentication request failed.',
       enrolledWpm: data.enrolledWpm,
       remainingAttempts: data.remainingAttempts,
+      retryAfterSeconds: data.retryAfterSeconds,
+      codeInvalidated: data.codeInvalidated,
     };
   }
 
@@ -79,6 +81,13 @@ export const authApi = {
   getChallenge: () => apiRequest('/api/auth/challenge'),
   register: (payload) => apiRequest('/api/auth/register', { method: 'POST', body: payload }),
   login: (payload) => apiRequest('/api/auth/login', { method: 'POST', body: payload }),
+  // OTP ZEN second authentication gateway endpoints
+  otpRequest: (payload) =>
+    apiRequest('/api/auth/otp/request', { method: 'POST', body: payload }),
+  otpVerify: (payload) =>
+    apiRequest('/api/auth/otp/verify', { method: 'POST', body: payload }),
+  otpResend: (payload) =>
+    apiRequest('/api/auth/otp/resend', { method: 'POST', body: payload }),
   // Fire-and-forget keepalive logout so UI clears instantaneously (<300ms)
   logoutKeepalive: () => {
     fetch(`${API_URL}/api/auth/logout`, {

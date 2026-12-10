@@ -6,6 +6,8 @@ MFBAS Flask API Gateway Application
 """
 import json
 import logging
+import os
+import threading
 
 from flask import Flask, jsonify
 from flask_cors import CORS
@@ -15,7 +17,9 @@ from config import Config
 from extensions import limiter
 from routes.auth import auth_bp
 from routes.dashboard import dashboard_bp
-from services.supabase_client import classify_supabase_error
+from routes.otp import otp_bp
+from services.notify import warm_mail_workers
+from services.supabase_client import classify_supabase_error, warm_supabase_clients
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -53,7 +57,7 @@ def create_app() -> Flask:
         app,
         origins=allowed_origins,
         supports_credentials=True,
-        allow_headers=["Content-Type", "X-CSRF-Token"],
+        allow_headers=["Content-Type", "X-CSRF-Token", "X-Device-Class"],
         methods=["GET", "POST", "DELETE", "OPTIONS"],
     )
 
@@ -61,6 +65,7 @@ def create_app() -> Flask:
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(dashboard_bp)
+    app.register_blueprint(otp_bp)
 
     @app.after_request
     def apply_security_headers(response):
@@ -94,6 +99,14 @@ def create_app() -> Flask:
     @app.get("/api/health")
     def health():
         return jsonify({"status": "ok", "service": "mfbas-api"}), 200
+
+    # Warm Supabase clients & SMTP worker connections once at startup without delaying tests
+    if os.getenv("PYTEST_CURRENT_TEST") is None and not app.config.get("TESTING"):
+        def _startup_warmup():
+            warm_supabase_clients()
+            warm_mail_workers()
+
+        threading.Thread(target=_startup_warmup, daemon=True, name="mfbas-warmup").start()
 
     return app
 

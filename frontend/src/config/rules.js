@@ -20,6 +20,14 @@ export const KEYSTROKE_REL_TOLERANCE = 0.5;
 export const KEYSTROKE_ABS_TOLERANCE = 0.35;
 export const MAX_FAILED_ATTEMPTS = 8;
 
+// OTP ZEN Gateway Rules (mirrored by backend/config.py)
+export const OTP_LENGTH = 5;
+export const OTP_TTL_SECONDS = 300;
+export const OTP_MAX_ATTEMPTS = 5;
+export const OTP_RESEND_COOLDOWN_SECONDS = 30;
+export const OTP_MAX_RESENDS_PER_15M = 3;
+export const OTP_LOCKOUT_MINUTES = 15;
+
 // Five 5-WPM Bands (non-neon purple/white/black palette)
 export const BANDS = [
   {

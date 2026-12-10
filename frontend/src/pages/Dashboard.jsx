@@ -215,18 +215,25 @@ export default function Dashboard() {
   };
 
   const profile = summary?.profile || user;
+  const authMethodRaw =
+    summary?.securityStatus?.authMethod || profile?.authMethod || user?.authMethod || 'keystroke';
+  const authMethodLabel = authMethodRaw === 'otp_zen' ? 'OTP ZEN' : 'Keystroke Analysis';
   const tierMeta = getTierByName(profile?.tier);
   const TierIcon = TIER_ICON_MAP[tierMeta.icon] || ShieldCheck;
 
   return (
     <div className="space-y-6">
       {/* Header Welcome Card */}
-      <GlassCard variant="strong" hoverScale={1.02} maxTilt={2} className="p-6">
+      <GlassCard variant="strong" hoverScale={1.02} maxTilt={5} className="glass-sheen-host p-6">
+        <span className="glass-sheen-bar" aria-hidden="true" />
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <div className="mb-1.5 flex items-center gap-2">
+            <div className="mb-1.5 flex flex-wrap items-center gap-2">
               <span className="glass-pill px-2.5 py-0.5 text-[10px] font-semibold tracking-[0.14em] text-[#B9A7E8] uppercase">
                 {profile?.role || 'USER'}
+              </span>
+              <span className="glass-pill px-2.5 py-0.5 text-[10px] font-semibold tracking-[0.1em] text-[#DCD3FA] uppercase">
+                Method: {authMethodLabel}
               </span>
               <span className="inline-flex items-center gap-1 text-xs text-[#B9A7E8]/80">
                 <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -316,7 +323,9 @@ export default function Dashboard() {
                 <Activity className="h-3.5 w-3.5" aria-hidden="true" />
                 Recent Login Attempts
               </span>
-              <span className="text-[11px] text-[#B9A7E8]/75">AES-256-GCM + EMA</span>
+              <span className="text-[11px] text-[#B9A7E8]/75">
+                {authMethodLabel} &middot; AES-256-GCM
+              </span>
             </div>
 
             <div className="max-h-44 space-y-2 overflow-y-auto pr-1">

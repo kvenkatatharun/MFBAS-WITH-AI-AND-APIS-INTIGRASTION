@@ -88,3 +88,34 @@ grant all privileges on table public.keystroke_templates to service_role;
 grant all privileges on table public.login_attempts to service_role;
 grant all privileges on table public.password_resets to service_role;
 grant select on table public.profiles to authenticated;
+
+-- ============================================================================
+-- 5. OTP ZEN Verification Codes (HMAC-SHA256 hashed, backend service_role only)
+-- ============================================================================
+
+create table if not exists public.otp_codes (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  code_hash text not null,
+  expires_at timestamptz not null,
+  attempts integer not null default 0,
+  used_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_otp_codes_user_time
+  on public.otp_codes (user_id, created_at desc);
+
+alter table public.otp_codes enable row level security;
+-- otp_codes: NO client policies (backend service_role only)
+grant all privileges on table public.otp_codes to service_role;
+
+-- 6. Additive mobile/tablet OTP-only enrollment status on profiles ('full' | 'otp_only')
+alter table public.profiles
+  add column if not exists enrollment_status text default 'full';
+
+-- Refresh PostgREST schema cache immediately so Flask sees otp_codes & enrollment_status right away
+notify pgrst, 'reload schema';
+
+-- Scheduled / periodic cleanup of expired OTP codes older than 1 day:
+-- delete from public.otp_codes where expires_at < now() - interval '1 day';

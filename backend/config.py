@@ -32,17 +32,36 @@ class Config:
     CHALLENGE_TTL_SECONDS: int = 300
     RESET_TOKEN_TTL_MINUTES: int = 15
 
-    # Gmail Delivery (SMTP App Password or Gmail API OAuth2)
+    # Gmail Delivery & Security Notifications (SMTP App Password or Gmail API OAuth2)
     MAIL_TRANSPORT: str = os.getenv("MAIL_TRANSPORT", "smtp").lower()
     GMAIL_EMAIL: str = (os.getenv("GMAIL_EMAIL") or os.getenv("GMAIL_USER") or "").strip()
     GMAIL_APP_PASSWORD: str = (
         os.getenv("GMAIL_APP_PASSWORD") or os.getenv("GMAIL_PASS") or ""
     ).strip()
     SMTP_SERVER: str = os.getenv("SMTP_SERVER", "smtp.gmail.com").strip()
-    SMTP_PORT: int = int(os.getenv("SMTP_PORT", "465"))
+    SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587"))
     GMAIL_CLIENT_ID: str = os.getenv("GMAIL_CLIENT_ID", "").strip()
     GMAIL_CLIENT_SECRET: str = os.getenv("GMAIL_CLIENT_SECRET", "").strip()
-    GMAIL_OAUTH_REFRESH_TOKEN: str = os.getenv("GMAIL_OAUTH_REFRESH_TOKEN", "").strip()
+    GMAIL_OAUTH_REFRESH_TOKEN: str = (
+        os.getenv("GMAIL_REFRESH_TOKEN") or os.getenv("GMAIL_OAUTH_REFRESH_TOKEN") or ""
+    ).strip()
+    MAIL_FROM_NAME: str = os.getenv("MAIL_FROM_NAME", "MFBAS Security").strip()
+    MAIL_TZ: str = os.getenv("MAIL_TZ", "Asia/Kolkata").strip()
+    LOGIN_EMAIL_COOLDOWN_SECONDS: int = int(os.getenv("LOGIN_EMAIL_COOLDOWN_SECONDS", "60"))
+    NOTIFY_ON_ACCOUNT_DELETED: bool = os.getenv("NOTIFY_ON_ACCOUNT_DELETED", "1") == "1"
+    NOTIFY_ON_KEYSTROKE_RESET: bool = os.getenv("NOTIFY_ON_KEYSTROKE_RESET", "1") == "1"
+    NOTIFY_ON_PASSWORD_CHANGED: bool = os.getenv("NOTIFY_ON_PASSWORD_CHANGED", "1") == "1"
+
+    # OTP ZEN & Mobile Device Policy Constants
+    OTP_PEPPER: str = (os.getenv("OTP_PEPPER") or "").strip()
+    OTP_LENGTH: int = int(os.getenv("OTP_LENGTH", "5"))
+    OTP_TTL_SECONDS: int = int(os.getenv("OTP_TTL_SECONDS", "300"))
+    OTP_MAX_ATTEMPTS: int = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
+    OTP_RESEND_COOLDOWN_SECONDS: int = int(os.getenv("OTP_RESEND_COOLDOWN_SECONDS", "30"))
+    OTP_MAX_RESENDS_PER_15M: int = int(os.getenv("OTP_MAX_RESENDS_PER_15M", "3"))
+    OTP_LOCKOUT_MINUTES: int = int(os.getenv("OTP_LOCKOUT_MINUTES", "15"))
+    OTP_REQUESTS_PER_HOUR: int = int(os.getenv("OTP_REQUESTS_PER_HOUR", "10"))
+    ALLOW_MOBILE_REGISTER: bool = os.getenv("ALLOW_MOBILE_REGISTER", "1") == "1"
 
     # Enrollment & Phrase Settings
     ENROLLMENT_PHRASE: str = "The quick neon fox jumps over the secure dog."

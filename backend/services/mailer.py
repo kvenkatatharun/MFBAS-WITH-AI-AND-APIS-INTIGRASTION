@@ -1,71 +1,152 @@
 """
-Gmail Password Reset Email Service
-Supports both:
-1) Gmail SMTP with App Password (default: MAIL_TRANSPORT=smtp)
-2) Gmail REST API with OAuth2 Refresh Token (MAIL_TRANSPORT=gmail_api)
-Never logs raw reset tokens or passwords.
+Warm Gmail Delivery Transport Service
+- Maintains per-worker thread-local reusable SMTP connections (NOOP healthcheck + auto-reconnect)
+- Supports Gmail API with pooled httpx.Client session & cached OAuth2 access tokens
+- Sanitizes headers to prevent CRLF injection; never logs passwords or email bodies
 """
 import base64
+from email.message import EmailMessage
 import json
+import logging
 import smtplib
 import ssl
-import urllib.parse
-import urllib.request
-from email.message import EmailMessage
+import threading
+import time
+
+import httpx
 
 from config import Config
+from services.email_templates import build_forgot_password_email
+
+logger = logging.getLogger("mfbas.mailer")
+
+_SMTP_LOCAL = threading.local()
+_SSL_CONTEXT = ssl.create_default_context()
+
+_GMAIL_HTTP_LOCK = threading.Lock()
+_GMAIL_HTTP_CLIENT: httpx.Client | None = None
+_OAUTH_TOKEN_CACHE: dict[str, object] = {"token": "", "expires_at": 0.0}
 
 
-def _build_reset_html(reset_url: str) -> str:
-    """Clean inline-CSS HTML email matching MFBAS purple/white/black aesthetic."""
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="UTF-8"><title>MFBAS Password Reset</title></head>
-<body style="margin:0;padding:32px 16px;background-color:#07050D;font-family:Arial,Helvetica,sans-serif;color:#F5F3FA;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:540px;margin:0 auto;background:linear-gradient(145deg,#1D1338,#0E0A1B);border:1px solid #4A3880;border-radius:18px;padding:32px;">
-    <tr>
-      <td>
-        <div style="font-size:13px;letter-spacing:4px;font-weight:700;color:#B9A7E8;text-transform:uppercase;margin-bottom:8px;">
-          MFBAS SECURITY
-        </div>
-        <h1 style="margin:0 0 14px;font-size:22px;line-height:1.3;color:#F5F3FA;">
-          Reset your account password
-        </h1>
-        <p style="margin:0 0 22px;font-size:14px;line-height:1.6;color:#DCD4F2;">
-          We received a request to reset your MFBAS password. Click the button below to choose a new password, then sign in with your enrolled keystroke pattern.
-        </p>
-        <div style="margin:26px 0;">
-          <a href="{reset_url}" style="display:inline-block;padding:13px 26px;background-color:#6B4FBB;color:#F5F3FA;text-decoration:none;border-radius:999px;font-weight:600;font-size:14px;border:1px solid #B9A7E8;">
-            Create new password
-          </a>
-        </div>
-        <p style="margin:0 0 10px;font-size:12px;line-height:1.5;color:#B9A7E8;">
-          This link expires in {Config.RESET_TOKEN_TTL_MINUTES} minutes and can only be used once.
-        </p>
-        <p style="margin:0;font-size:12px;line-height:1.5;color:#8D7EB5;">
-          Didn't request this? You can safely ignore this email—your account remains protected.
-        </p>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>"""
+def sanitize_header(value: str | None) -> str:
+    """Strips CR, LF, and null bytes from header values to prevent email header injection."""
+    if not value:
+        return ""
+    return str(value).replace("\r", " ").replace("\n", " ").replace("\x00", "").strip()
 
 
-def _send_via_smtp(recipient: str, msg: EmailMessage) -> None:
+def is_mail_configured() -> bool:
+    """Returns True when the selected Gmail transport has valid non-empty credentials."""
+    if Config.MAIL_TRANSPORT == "gmail_api":
+        return bool(
+            Config.GMAIL_EMAIL
+            and Config.GMAIL_CLIENT_ID
+            and Config.GMAIL_CLIENT_SECRET
+            and Config.GMAIL_OAUTH_REFRESH_TOKEN
+        )
+    return bool(Config.GMAIL_EMAIL and Config.GMAIL_APP_PASSWORD)
+
+
+def _open_smtp_connection():
+    """Creates and authenticates a fresh Gmail SMTP connection."""
     if not Config.GMAIL_EMAIL or not Config.GMAIL_APP_PASSWORD:
-        raise RuntimeError("GMAIL_EMAIL and GMAIL_APP_PASSWORD must be configured for SMTP.")
+        raise RuntimeError("GMAIL_USER/GMAIL_EMAIL and GMAIL_APP_PASSWORD are required for SMTP.")
 
-    context = ssl.create_default_context()
     if Config.SMTP_PORT == 465:
-        with smtplib.SMTP_SSL(Config.SMTP_SERVER, Config.SMTP_PORT, context=context, timeout=15) as server:
-            server.login(Config.GMAIL_EMAIL, Config.GMAIL_APP_PASSWORD)
-            server.send_message(msg)
+        server = smtplib.SMTP_SSL(
+            Config.SMTP_SERVER,
+            Config.SMTP_PORT,
+            context=_SSL_CONTEXT,
+            timeout=10,
+        )
     else:
-        with smtplib.SMTP(Config.SMTP_SERVER, Config.SMTP_PORT, timeout=15) as server:
-            server.starttls(context=context)
-            server.login(Config.GMAIL_EMAIL, Config.GMAIL_APP_PASSWORD)
+        server = smtplib.SMTP(Config.SMTP_SERVER, Config.SMTP_PORT, timeout=10)
+        server.starttls(context=_SSL_CONTEXT)
+    server.login(Config.GMAIL_EMAIL, Config.GMAIL_APP_PASSWORD)
+    return server
+
+
+def _close_cached_smtp() -> None:
+    conn = getattr(_SMTP_LOCAL, "conn", None)
+    _SMTP_LOCAL.conn = None
+    if conn is not None:
+        try:
+            conn.quit()
+        except Exception:
+            pass
+
+
+def _get_warm_smtp_connection():
+    """Returns thread-local warm SMTP connection, checking NOOP keepalive first."""
+    conn = getattr(_SMTP_LOCAL, "conn", None)
+    if conn is not None:
+        try:
+            status_code, _ = conn.noop()
+            if status_code == 250:
+                return conn
+        except Exception:
+            pass
+        _close_cached_smtp()
+
+    conn = _open_smtp_connection()
+    _SMTP_LOCAL.conn = conn
+    return conn
+
+
+def _send_via_smtp(msg: EmailMessage) -> None:
+    """Sends using thread-local reusable SMTP socket; reconnects once automatically if stale."""
+    for attempt in range(2):
+        try:
+            server = _get_warm_smtp_connection()
             server.send_message(msg)
+            return
+        except (smtplib.SMTPException, OSError):
+            _close_cached_smtp()
+            if attempt == 1:
+                raise
+
+
+def _get_gmail_http_client() -> httpx.Client:
+    """Returns pooled HTTP client reused across Gmail API requests."""
+    global _GMAIL_HTTP_CLIENT
+    with _GMAIL_HTTP_LOCK:
+        if _GMAIL_HTTP_CLIENT is None:
+            _GMAIL_HTTP_CLIENT = httpx.Client(
+                timeout=httpx.Timeout(10.0, connect=5.0),
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            )
+        return _GMAIL_HTTP_CLIENT
+
+
+def _get_gmail_access_token() -> str:
+    """Returns cached Google OAuth2 access token or refreshes cleanly when expired."""
+    now = time.monotonic()
+    with _GMAIL_HTTP_LOCK:
+        cached = str(_OAUTH_TOKEN_CACHE.get("token") or "")
+        exp = float(_OAUTH_TOKEN_CACHE.get("expires_at") or 0.0)
+        if cached and now < exp:
+            return cached
+
+    client = _get_gmail_http_client()
+    resp = client.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "client_id": Config.GMAIL_CLIENT_ID,
+            "client_secret": Config.GMAIL_CLIENT_SECRET,
+            "refresh_token": Config.GMAIL_OAUTH_REFRESH_TOKEN,
+            "grant_type": "refresh_token",
+        },
+    )
+    if resp.status_code >= 300:
+        raise RuntimeError("Failed to refresh Gmail OAuth2 access token.")
+    payload = resp.json()
+    token = payload["access_token"]
+    ttl = max(60, int(payload.get("expires_in", 3600)) - 60)
+
+    with _GMAIL_HTTP_LOCK:
+        _OAUTH_TOKEN_CACHE["token"] = token
+        _OAUTH_TOKEN_CACHE["expires_at"] = time.monotonic() + ttl
+    return token
 
 
 def _send_via_gmail_api(msg: EmailMessage) -> None:
@@ -76,54 +157,74 @@ def _send_via_gmail_api(msg: EmailMessage) -> None:
     ):
         raise RuntimeError("Gmail API OAuth2 credentials are incomplete.")
 
-    # Exchange refresh token for short-lived access token
-    token_data = urllib.parse.urlencode(
-        {
-            "client_id": Config.GMAIL_CLIENT_ID,
-            "client_secret": Config.GMAIL_CLIENT_SECRET,
-            "refresh_token": Config.GMAIL_OAUTH_REFRESH_TOKEN,
-            "grant_type": "refresh_token",
-        }
-    ).encode("utf-8")
-
-    token_req = urllib.request.Request(
-        "https://oauth2.googleapis.com/token",
-        data=token_data,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST",
-    )
-    with urllib.request.urlopen(token_req, timeout=15) as resp:
-        access_token = json.loads(resp.read().decode("utf-8"))["access_token"]
-
+    access_token = _get_gmail_access_token()
     raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
-    send_body = json.dumps({"raw": raw_b64}).encode("utf-8")
-    send_req = urllib.request.Request(
+    client = _get_gmail_http_client()
+
+    resp = client.post(
         "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-        data=send_body,
         headers={
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
         },
-        method="POST",
+        content=json.dumps({"raw": raw_b64}),
     )
-    with urllib.request.urlopen(send_req, timeout=15) as resp:
-        if resp.status >= 300:
-            raise RuntimeError("Gmail API failed to send reset email.")
+    # Retry once if cached access token was revoked early
+    if resp.status_code == 401:
+        with _GMAIL_HTTP_LOCK:
+            _OAUTH_TOKEN_CACHE["token"] = ""
+            _OAUTH_TOKEN_CACHE["expires_at"] = 0.0
+        access_token = _get_gmail_access_token()
+        resp = client.post(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            content=json.dumps({"raw": raw_b64}),
+        )
+
+    if resp.status_code >= 300:
+        raise RuntimeError("Gmail API failed to send email.")
 
 
-def send_password_reset_email(recipient: str, reset_url: str) -> None:
-    """Sends the password reset email via configured Gmail transport."""
+def warm_mail_transport() -> None:
+    """Warms the current thread's SMTP connection or OAuth2 client cleanly."""
+    if not is_mail_configured():
+        return
+    try:
+        if Config.MAIL_TRANSPORT == "gmail_api":
+            _get_gmail_access_token()
+        else:
+            _get_warm_smtp_connection()
+    except Exception as exc:
+        logger.warning(f"mail_warmup_skipped reason={type(exc).__name__}")
+
+
+def send_email(recipient: str, subject: str, html_body: str, text_body: str) -> None:
+    """Sends a multipart/alternative (text + inline-CSS HTML) message via configured transport."""
+    clean_to = sanitize_header(recipient)
+    clean_subject = sanitize_header(subject)
+    clean_from_name = sanitize_header(Config.MAIL_FROM_NAME or "MFBAS Security")
+    clean_from_email = sanitize_header(Config.GMAIL_EMAIL)
+
+    if not clean_to or "\n" in clean_to or not clean_from_email:
+        raise ValueError("Invalid sender or recipient email address.")
+
     msg = EmailMessage()
-    msg["Subject"] = "MFBAS — Password Reset Request"
-    msg["From"] = f"MFBAS Security <{Config.GMAIL_EMAIL}>"
-    msg["To"] = recipient
-    msg.set_content(
-        f"Reset your MFBAS password using this link (valid {Config.RESET_TOKEN_TTL_MINUTES} minutes): {reset_url}\n"
-        "If you did not request this, safely ignore this message."
-    )
-    msg.add_alternative(_build_reset_html(reset_url), subtype="html")
+    msg["Subject"] = clean_subject
+    msg["From"] = f"{clean_from_name} <{clean_from_email}>"
+    msg["To"] = clean_to
+    msg.set_content(text_body)
+    msg.add_alternative(html_body, subtype="html")
 
     if Config.MAIL_TRANSPORT == "gmail_api":
         _send_via_gmail_api(msg)
     else:
-        _send_via_smtp(recipient, msg)
+        _send_via_smtp(msg)
+
+
+def send_password_reset_email(recipient: str, reset_url: str) -> None:
+    """Sends the restyled forgot-password email using the warm mail transport."""
+    subject, html_body, text_body = build_forgot_password_email(reset_url)
+    send_email(recipient, subject, html_body, text_body)
