@@ -35,10 +35,11 @@ export function useMouse({ disabled = false } = {}) {
       if (!cached) {
         gsap.set(el, { transformPerspective: 1000, force3D: true });
         cached = {
-          scale: gsap.quickTo(el, 'scale', { duration: 0.25, ease: 'expo.out' }),
+          scaleX: gsap.quickTo(el, 'scaleX', { duration: 0.25, ease: 'expo.out' }),
+          scaleY: gsap.quickTo(el, 'scaleY', { duration: 0.25, ease: 'expo.out' }),
           z: gsap.quickTo(el, 'z', { duration: 0.25, ease: 'expo.out' }),
-          rx: gsap.quickTo(el, 'rotateX', { duration: 0.25, ease: 'power3.out' }),
-          ry: gsap.quickTo(el, 'rotateY', { duration: 0.25, ease: 'power3.out' }),
+          rx: gsap.quickTo(el, 'rotationX', { duration: 0.25, ease: 'power3.out' }),
+          ry: gsap.quickTo(el, 'rotationY', { duration: 0.25, ease: 'power3.out' }),
         };
         setterCache.set(el, cached);
       }
@@ -54,7 +55,8 @@ export function useMouse({ disabled = false } = {}) {
       document.body.classList.remove('glass-focus-active');
 
       const s = getCardSetters(el);
-      s.scale(1);
+      s.scaleX(1);
+      s.scaleY(1);
       s.z(0);
       s.rx(0);
       s.ry(0);
@@ -95,7 +97,8 @@ export function useMouse({ disabled = false } = {}) {
           markHierarchy(activeCard);
           const hoverScale = Number(activeCard.dataset.hoverScale || 1.04);
           const s = getCardSetters(activeCard);
-          s.scale(hoverScale);
+          s.scaleX(hoverScale);
+          s.scaleY(hoverScale);
           s.z(22);
         }
       }

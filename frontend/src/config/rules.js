@@ -27,6 +27,17 @@ export const OTP_MAX_ATTEMPTS = 5;
 export const OTP_RESEND_COOLDOWN_SECONDS = 30;
 export const OTP_MAX_RESENDS_PER_15M = 3;
 export const OTP_LOCKOUT_MINUTES = 15;
+export const ALLOW_MOBILE_REGISTER = true;
+
+// Strict internal redirect allow-list for ?next= links from security emails (blocks open redirects)
+const ALLOWED_NEXT_PATHS = new Set(['/auth/dashboard', '/auth/login', '/auth/register']);
+
+export function getSafeRedirectTarget(rawNext, fallback = '/auth/dashboard') {
+  if (!rawNext || typeof rawNext !== 'string') return fallback;
+  const trimmed = rawNext.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return fallback;
+  return ALLOWED_NEXT_PATHS.has(trimmed) ? trimmed : fallback;
+}
 
 // Five 5-WPM Bands (non-neon purple/white/black palette)
 export const BANDS = [
@@ -134,7 +145,19 @@ export function getTierForWpm(wpm) {
   return getBandForWpm(wpm);
 }
 
+export const OTP_ONLY_TIER = {
+  name: 'OTP Only',
+  minWpm: 0,
+  maxWpm: Infinity,
+  label: 'OTP ZEN Active',
+  accent: '#B9A7E8',
+  badgeBg: 'rgba(107, 79, 187, 0.26)',
+  icon: 'MailCheck',
+  description: 'Signed up on mobile/tablet. Add your Keystroke profile on a desktop or laptop.',
+};
+
 export function getTierByName(name) {
+  if (name === OTP_ONLY_TIER.name) return OTP_ONLY_TIER;
   return (
     BANDS.find((t) => t.name === name) ||
     (name === BASIC_ELIGIBLE_TIER.name ? BASIC_ELIGIBLE_TIER : BANDS[0])

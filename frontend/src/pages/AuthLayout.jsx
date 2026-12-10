@@ -4,6 +4,8 @@ import { ArrowLeft, LayoutDashboard, Lock, LogIn, Shield, UserPlus } from 'lucid
 import AuthTransition from '../components/AuthTransition';
 import { WebGLFallbackBackground } from '../components/CanvasErrorBoundary';
 import CustomCursor from '../components/CustomCursor';
+import DeviceNotice from '../components/DeviceNotice';
+import UserAvatar from '../components/UserAvatar'; // Sidebar avatar badge (email-free UI)
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import useIsMobile from '../hooks/useIsMobile';
@@ -18,7 +20,7 @@ const AuthScene3D = lazy(() => import('../components/AuthScene3D'));
  * - Calm single-canvas 3D scene behind all auth panels
  */
 export default function AuthLayout() {
-  const { isAuthenticated, user } = useAuth();
+  const { isAuthenticated, user, avatarUrl } = useAuth(); // Cached signed avatar URL for sidebar badge
   const { showToast } = useToast();
   const navigate = useNavigate();
   const location = useLocation();
@@ -30,7 +32,7 @@ export default function AuthLayout() {
 
   const activeNavIndex = location.pathname.includes('/dashboard')
     ? 2
-    : location.pathname.includes('/login')
+    : location.pathname.includes('/login') || location.pathname.includes('/forgot-password')
       ? 1
       : 0;
 
@@ -149,13 +151,26 @@ export default function AuthLayout() {
 
           <div className="mt-8 border-t border-white/10 pt-4 text-[11px] text-[#B9A7E8]/75">
             {isAuthenticated ? (
-              <span>
-                Signed in as <strong className="text-[#F5F3FA]">{user?.username}</strong>
-              </span>
+              <div className="flex items-center gap-2.5">
+                <UserAvatar src={avatarUrl} username={user?.username} size="sm" />
+                <div className="min-w-0">
+                  <div className="truncate">
+                    Signed in as{' '}
+                    <strong className="text-[#F5F3FA]">
+                      {user?.displayName || user?.username}
+                    </strong>
+                  </div>
+                  {user?.displayName && (
+                    <div className="truncate text-[10px] text-[#B9A7E8]/75">@{user.username}</div>
+                  )}
+                </div>
+              </div>
             ) : (
               <span>Session locked until Keystroke or OTP ZEN passes.</span>
             )}
           </div>
+
+          <DeviceNotice variant="sidebar" />
         </aside>
 
         {/* Mobile Top Back Link */}
@@ -174,6 +189,7 @@ export default function AuthLayout() {
 
         {/* Active Auth Page Outlet (direction-aware 3D slide & crossfade) */}
         <main className="perspective-stage flex-1">
+          <DeviceNotice variant="floating" />
           <AuthTransition onRouteTransition={handleRouteTransition} />
         </main>
       </div>

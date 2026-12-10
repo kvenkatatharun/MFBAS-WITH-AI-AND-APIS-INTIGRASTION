@@ -519,3 +519,83 @@ def build_password_changed_email(user: dict, ctx: dict | None = None) -> tuple[s
     ]
     html_body, text_body = render_email(subject, blocks, include_about=False)
     return subject, html_body, text_body
+
+
+def build_profile_updated_email(user: dict, changed_fields: list[str], ctx: dict | None = None) -> tuple[str, str, str]:
+    """Confirmation sent when Edit Profile metadata (username, display name, bio) changes."""
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    fields_text = ", ".join(changed_fields) if changed_fields else "Profile details"
+    subject = f"MFBAS profile updated: {username}"
+    blocks = [
+        {"type": "heading", "text": f"Profile updated for {username}"},
+        {"type": "paragraph", "text": "Your MFBAS profile metadata was updated from your Dashboard."},
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Username", username),
+                ("Updated Fields", fields_text),
+                ("Updated At", timestamp_str),
+                ("IP Address", str(info.get("ip") or "Unknown")),
+            ],
+        },
+        {"type": "security_note", "text": "Wasn't you? Reset your password immediately."},
+        {"type": "button", "text": "Open Dashboard", "url": f"{Config.FRONTEND_URL}/auth/dashboard"},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=False)
+    return subject, html_body, text_body
+
+
+def build_email_change_otp_email(user: dict, code: str, new_email: str, ctx: dict | None = None) -> tuple[str, str, str]:
+    """OTP ZEN verification code sent to the NEW email address during email change."""
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    ttl_minutes = max(1, int(Config.OTP_TTL_SECONDS // 60))
+    subject = "Verify your new MFBAS email address"
+    blocks = [
+        {"type": "heading", "text": f"Hi {username}, confirm your new email"},
+        {"type": "otp_code", "caption": "Email Change Verification Code", "code": code},
+        {
+            "type": "paragraph",
+            "text": f"Enter this 5-digit code to move your MFBAS account to {new_email}. Expires in {ttl_minutes} minutes.",
+        },
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Requested At", timestamp_str),
+                ("New Email", new_email),
+                ("IP Address", str(info.get("ip") or "Unknown")),
+            ],
+        },
+        {"type": "security_note", "text": "Did not request an email change? Ignore this message."},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=False, show_dashboard_button=False)
+    return subject, html_body, text_body
+
+
+def build_email_change_notice_email(user: dict, old_email: str, new_email: str, ctx: dict | None = None) -> tuple[str, str, str]:
+    """Security notice sent to the OLD email address after verified email change completes."""
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    subject = f"MFBAS security alert: email changed for {username}"
+    blocks = [
+        {"type": "heading", "text": "Your MFBAS email address was changed"},
+        {"type": "paragraph", "text": "Your verified email address has been updated following OTP confirmation."},
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Account", username),
+                ("Previous Email", old_email),
+                ("New Email", new_email),
+                ("Changed At", timestamp_str),
+                ("IP Address", str(info.get("ip") or "Unknown")),
+            ],
+        },
+        {"type": "security_note", "text": "Wasn't you? Secure your account immediately via Reset Password."},
+        {"type": "button", "text": "Reset Password", "url": f"{Config.FRONTEND_URL}/auth/login?forgot=1"},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=False, show_dashboard_button=False)
+    return subject, html_body, text_body

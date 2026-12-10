@@ -9,6 +9,7 @@ import hmac
 import secrets
 
 OTP_PURPOSE_LOGIN = "otp_zen_login"
+OTP_PURPOSE_EMAIL_CHANGE = "email_change"
 
 
 def is_valid_otp_format(code: str, length: int = 5) -> bool:

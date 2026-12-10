@@ -13,10 +13,13 @@ import time
 from config import Config
 from services.email_templates import (
     build_account_deleted_email,
+    build_email_change_notice_email,
+    build_email_change_otp_email,
     build_keystroke_reset_email,
     build_login_email,
     build_otp_email,
     build_password_changed_email,
+    build_profile_updated_email,
     build_register_email,
 )
 from services.mailer import is_mail_configured, send_email, warm_mail_transport
@@ -239,3 +242,30 @@ def send_otp_email(user: dict, code: str, ctx: dict | None = None, on_failure=No
     if not queued:
         _set_otp_status(keys, "failed", reason="EnqueueFailed")
     return queued
+
+
+def send_profile_updated_email(user: dict, changed_fields: list[str], ctx: dict | None = None) -> bool:
+    """Confirmation email sent when NOTIFY_ON_PROFILE_UPDATE is true."""
+    if not Config.NOTIFY_ON_PROFILE_UPDATE:
+        return False
+    recipient = user.get("email")
+    if not recipient or not is_mail_configured():
+        return False
+    subject, html_body, text_body = build_profile_updated_email(user, changed_fields, ctx)
+    return _enqueue("profile_updated", recipient, subject, html_body, text_body)
+
+
+def send_email_change_otp_email(user: dict, code: str, new_email: str, ctx: dict | None = None) -> bool:
+    """Dispatches 5-digit OTP confirmation code to the NEW email address."""
+    if not new_email or not is_mail_configured():
+        return False
+    subject, html_body, text_body = build_email_change_otp_email(user, code, new_email, ctx)
+    return _enqueue("email_change_otp", new_email, subject, html_body, text_body)
+
+
+def send_email_change_notice_email(user: dict, old_email: str, new_email: str, ctx: dict | None = None) -> bool:
+    """Sends security alert to OLD email address once email change completes."""
+    if not old_email or not is_mail_configured():
+        return False
+    subject, html_body, text_body = build_email_change_notice_email(user, old_email, new_email, ctx)
+    return _enqueue("email_change_notice", old_email, subject, html_body, text_body)

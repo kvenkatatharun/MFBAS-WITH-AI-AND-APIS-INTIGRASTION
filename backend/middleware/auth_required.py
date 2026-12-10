@@ -85,57 +85,81 @@ def issue_session_tokens(user_profile: dict, auth_method: str = "keystroke") -> 
     return session_jwt, csrf_token
 
 
+def _resolve_session(require_csrf: bool = False):
+    """
+    Shared JWT cookie + JTI revocation + DB profile validator.
+    Returns (ok, profile, csrf_token, auth_method, err_tuple) where err_tuple is (status, code, message).
+    """
+    raw_jwt = request.cookies.get(Config.SESSION_COOKIE_NAME)
+    if not raw_jwt:
+        return False, None, "", "keystroke", (401, "UNAUTHORIZED", "Authentication required.")
+
+    try:
+        claims = jwt.decode(raw_jwt, Config.JWT_SECRET, algorithms=["HS256"])
+    except jwt.PyJWTError:
+        return False, None, "", "keystroke", (401, "INVALID_SESSION", "Session is invalid or expired.")
+
+    if is_jti_revoked(claims.get("jti")):
+        return False, None, "", "keystroke", (401, "SESSION_REVOKED", "Session signed out. Please log in again.")
+
+    if require_csrf and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        header_csrf = request.headers.get("X-CSRF-Token", "")
+        token_csrf = claims.get("csrf", "")
+        if not header_csrf or not token_csrf or not hmac.compare_digest(header_csrf, token_csrf):
+            # Explicit 403 CSRF error code for invalid or missing CSRF token
+            return False, None, "", "keystroke", (403, "CSRF", "Invalid or missing CSRF token.")
+
+    try:
+        admin = get_admin_client()
+        res = (
+            admin.table("profiles")
+            .select(
+                "id,username,display_name,bio,email,role,tier,tier_locked,enrollment_status,avatar_path,avatar_updated_at,session_version,last_login_at,created_at"
+            )
+            .eq("id", claims["sub"])
+            .limit(1)
+            .execute()
+        )
+        rows = res.data or []
+    except Exception as exc:
+        status, code, message = classify_supabase_error(
+            exc, default_code="AUTH_BACKEND_ERROR", default_message="Unable to verify session."
+        )
+        return False, None, "", "keystroke", (status, code, message)
+
+    if not rows:
+        return False, None, "", "keystroke", (401, "UNAUTHORIZED", "Session no longer valid.")
+
+    profile = rows[0]
+    if int(profile.get("session_version", 1)) != int(claims.get("sv", -1)):
+        return False, None, "", "keystroke", (401, "SESSION_REVOKED", "Session revoked. Please log in again.")
+
+    auth_method = "otp_zen" if claims.get("am") == "otp_zen" else "keystroke"
+    return True, profile, claims.get("csrf", ""), auth_method, None
+
+
+def resolve_optional_session():
+    """Returns (profile, csrf_token, auth_method) or (None, '', 'keystroke') cleanly without throwing."""
+    ok, profile, csrf_token, auth_method, _err = _resolve_session(require_csrf=False)
+    if not ok:
+        return None, "", "keystroke"
+    return profile, csrf_token, auth_method
+
+
 def auth_required(require_csrf: bool = True):
     """Decorator enforcing valid httpOnly session cookie and optional CSRF check."""
 
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            raw_jwt = request.cookies.get(Config.SESSION_COOKIE_NAME)
-            if not raw_jwt:
-                return jsonify({"code": "UNAUTHORIZED", "message": "Authentication required."}), 401
-
-            try:
-                claims = jwt.decode(raw_jwt, Config.JWT_SECRET, algorithms=["HS256"])
-            except jwt.PyJWTError:
-                return jsonify({"code": "INVALID_SESSION", "message": "Session is invalid or expired."}), 401
-
-            if is_jti_revoked(claims.get("jti")):
-                return jsonify({"code": "SESSION_REVOKED", "message": "Session signed out. Please log in again."}), 401
-
-            if require_csrf and request.method in ("POST", "PUT", "PATCH", "DELETE"):
-                header_csrf = request.headers.get("X-CSRF-Token", "")
-                token_csrf = claims.get("csrf", "")
-                if not header_csrf or not token_csrf or not hmac.compare_digest(header_csrf, token_csrf):
-                    return jsonify({"code": "CSRF_INVALID", "message": "Invalid or missing CSRF token."}), 403
-
-            # Confirm user still exists and session_version wasn't invalidated
-            try:
-                admin = get_admin_client()
-                res = (
-                    admin.table("profiles")
-                    .select("id,username,email,role,tier,tier_locked,enrollment_status,session_version,last_login_at,created_at")
-                    .eq("id", claims["sub"])
-                    .limit(1)
-                    .execute()
-                )
-                rows = res.data or []
-            except Exception as exc:
-                status, code, message = classify_supabase_error(
-                    exc, default_code="AUTH_BACKEND_ERROR", default_message="Unable to verify session."
-                )
+            ok, profile, csrf_token, auth_method, err = _resolve_session(require_csrf=require_csrf)
+            if not ok:
+                status, code, message = err
                 return jsonify({"code": code, "message": message}), status
 
-            if not rows:
-                return jsonify({"code": "UNAUTHORIZED", "message": "Session no longer valid."}), 401
-
-            profile = rows[0]
-            if int(profile.get("session_version", 1)) != int(claims.get("sv", -1)):
-                return jsonify({"code": "SESSION_REVOKED", "message": "Session revoked. Please log in again."}), 401
-
             g.current_user = profile
-            g.csrf_token = claims.get("csrf", "")
-            g.auth_method = "otp_zen" if claims.get("am") == "otp_zen" else "keystroke"
+            g.csrf_token = csrf_token
+            g.auth_method = auth_method
             return fn(*args, **kwargs)
 
         return wrapper

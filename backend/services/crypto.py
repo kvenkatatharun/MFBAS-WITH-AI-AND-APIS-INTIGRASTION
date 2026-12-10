@@ -17,6 +17,7 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 AAD_CONTEXT = b"mfbas-keystroke-template-v1"
+SESSION_AAD_CONTEXT = b"mfbas-keystroke-session-v1"
 PASSWORD_REGEX = re.compile(r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,128}$")
 
 
@@ -46,6 +47,28 @@ def decrypt_template(nonce: bytes, ciphertext: bytes, key_b64: str) -> dict[str,
     """Decrypts and verifies AES-256-GCM keystroke template bytes."""
     key = _load_aes_key(key_b64)
     plaintext = AESGCM(key).decrypt(nonce, ciphertext, AAD_CONTEXT)
+    return json.loads(plaintext.decode("utf-8"))
+
+
+def encrypt_session_payload(session_arrays: dict[str, Any], key_b64: str) -> bytes:
+    """
+    Encrypts per-position hold/press/release timing arrays using AES-256-GCM with AAD
+    'mfbas-keystroke-session-v1'. Returns single bytea: 12-byte nonce + ciphertext+tag.
+    """
+    key = _load_aes_key(key_b64)
+    nonce = os.urandom(12)
+    plaintext = json.dumps(session_arrays, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ciphertext = AESGCM(key).encrypt(nonce, plaintext, SESSION_AAD_CONTEXT)
+    return nonce + ciphertext
+
+
+def decrypt_session_payload(packed: bytes, key_b64: str) -> dict[str, Any]:
+    """Decrypts single bytea keystroke session payload (nonce + ciphertext+tag)."""
+    if not packed or len(packed) < 28:
+        raise ValueError("Invalid encrypted session payload.")
+    key = _load_aes_key(key_b64)
+    nonce, ciphertext = packed[:12], packed[12:]
+    plaintext = AESGCM(key).decrypt(nonce, ciphertext, SESSION_AAD_CONTEXT)
     return json.loads(plaintext.decode("utf-8"))
 
 

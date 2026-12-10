@@ -49,6 +49,7 @@ export function useKeystroke({
   const endTimeRef = useRef(null);
   const lastUpTimeRef = useRef(null);
   const lastInputTimeRef = useRef(null);
+  const totalPressesRef = useRef(0);
   const challengeNonceRef = useRef('');
   const rafPendingRef = useRef(0);
   const lastEligibleRef = useRef(false);
@@ -271,12 +272,14 @@ export function useKeystroke({
     }
 
     if (event.key === 'Backspace' || event.key === 'Delete') {
+      totalPressesRef.current += 1;
       endTimeRef.current = null;
       return;
     }
 
     if (event.key.length !== 1) return;
 
+    totalPressesRef.current += 1;
     const now = performance.now();
     if (startTimeRef.current === null) {
       startTimeRef.current = now;
@@ -351,6 +354,7 @@ export function useKeystroke({
         endTimeRef.current = null;
         lastUpTimeRef.current = null;
         lastInputTimeRef.current = null;
+        totalPressesRef.current = 0;
         eventsRef.current = [];
         heldKeysRef.current.clear();
       } else {
@@ -417,6 +421,7 @@ export function useKeystroke({
     endTimeRef.current = null;
     lastUpTimeRef.current = null;
     lastInputTimeRef.current = null;
+    totalPressesRef.current = 0;
     lastEligibleRef.current = false;
 
     if (inputRef.current) {
@@ -484,6 +489,7 @@ export function useKeystroke({
       phrase: typed,
       isExact: typed === phrase && accuracy === 100,
       accuracy,
+      totalKeyPresses: Math.max(typed.length, totalPressesRef.current),
       wpm,
       events: sanitizedEvents,
       challengeNonce: nonce,

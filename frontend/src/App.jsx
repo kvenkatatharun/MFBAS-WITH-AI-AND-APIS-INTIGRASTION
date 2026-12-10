@@ -173,6 +173,7 @@ export default function App() {
               <Route index element={<Navigate to="register" replace />} />
               <Route path="register" element={<Register />} />
               <Route path="login" element={<Login />} />
+              <Route path="forgot-password" element={<Login initialForgot />} />
               <Route
                 path="dashboard"
                 element={

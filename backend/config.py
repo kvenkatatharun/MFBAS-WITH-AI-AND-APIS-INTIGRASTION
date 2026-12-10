@@ -51,6 +51,8 @@ class Config:
     NOTIFY_ON_ACCOUNT_DELETED: bool = os.getenv("NOTIFY_ON_ACCOUNT_DELETED", "1") == "1"
     NOTIFY_ON_KEYSTROKE_RESET: bool = os.getenv("NOTIFY_ON_KEYSTROKE_RESET", "1") == "1"
     NOTIFY_ON_PASSWORD_CHANGED: bool = os.getenv("NOTIFY_ON_PASSWORD_CHANGED", "1") == "1"
+    # Email confirmation toggle for Edit Profile metadata changes
+    NOTIFY_ON_PROFILE_UPDATE: bool = os.getenv("NOTIFY_ON_PROFILE_UPDATE", "1") == "1"
 
     # OTP ZEN & Mobile Device Policy Constants
     OTP_PEPPER: str = (os.getenv("OTP_PEPPER") or "").strip()

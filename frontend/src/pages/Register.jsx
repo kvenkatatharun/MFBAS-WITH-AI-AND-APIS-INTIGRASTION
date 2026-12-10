@@ -4,6 +4,7 @@ import { CheckCircle2, Eye, EyeOff, RotateCcw, ShieldPlus, UserCheck } from 'luc
 import GlassCard from '../components/GlassCard';
 import KeystrokePhraseBox from '../components/KeystrokePhraseBox';
 import {
+  ALLOW_MOBILE_REGISTER,
   ENROLL_SAMPLES,
   MIN_ELIGIBLE_WPM,
   evaluatePasswordStrength,
@@ -12,6 +13,7 @@ import {
 import { useToast } from '../context/ToastContext';
 import useKeystroke from '../hooks/useKeystroke';
 import { authApi } from '../services/authApi';
+import { useDeviceCapability } from '../utils/device';
 
 /**
  * Biometric Enrollment & Account Registration Page (/auth/register)
@@ -22,6 +24,7 @@ import { authApi } from '../services/authApi';
 export default function Register() {
   const navigate = useNavigate();
   const { showToast } = useToast();
+  const { supportsKeystroke } = useDeviceCapability();
 
   const [role, setRole] = useState('USER');
   const [username, setUsername] = useState('');
@@ -63,6 +66,31 @@ export default function Register() {
       return;
     }
 
+    // Mobile & tablet OTP-only registration path when ALLOW_MOBILE_REGISTER is enabled
+    if (!supportsKeystroke) {
+      if (!ALLOW_MOBILE_REGISTER) {
+        showToast('Please register on a desktop or laptop.', 'error');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const res = await authApi.register({
+          role,
+          username: username.trim(),
+          email: email.trim(),
+          password,
+          otpOnly: true,
+        });
+        setSubmitting(false);
+        showToast(res.message || 'Profile created in OTP ZEN mode.', 'success');
+        navigate('/auth/login');
+      } catch (err) {
+        setSubmitting(false);
+        showToast(err.message || 'Registration failed.', 'error');
+      }
+      return;
+    }
+
     const snap = await keystroke.getSnapshot();
     if (!snap.isExact) {
       showToast('Phrase not exact, try again.', 'error');
@@ -79,7 +107,13 @@ export default function Register() {
     setBelowMfbasSpeed(null);
     const nextSamples = [
       ...capturedSamples,
-      { phrase: snap.phrase, wpm: snap.wpm, events: snap.events },
+      // Include totalKeyPresses for encrypted Keystroke ID accuracy analytics
+      {
+        phrase: snap.phrase,
+        wpm: snap.wpm,
+        events: snap.events,
+        totalKeyPresses: snap.totalKeyPresses,
+      },
     ];
 
     if (nextSamples.length < ENROLL_SAMPLES) {
@@ -105,6 +139,7 @@ export default function Register() {
               phrase: nextSamples[0].phrase,
               wpm: nextSamples[0].wpm,
               events: nextSamples[0].events,
+              totalKeyPresses: nextSamples[0].totalKeyPresses,
               challengeNonce: snap.challengeNonce,
             }
           : {
@@ -271,88 +306,110 @@ export default function Register() {
           </div>
         </div>
 
-        {/* Enrolled speed below 75 WPM friendly retry banner (no partial account created) */}
-        {belowMfbasSpeed !== null && (
-          <div className="glass-tile flex flex-wrap items-center justify-between gap-3 border-[#C4738E]/50 px-4 py-3 text-xs text-[#F5F3FA]">
-            <span>
-              Your enrolled speed is <strong>{belowMfbasSpeed} WPM</strong>. MFBAS needs{' '}
-              <strong>75+ WPM</strong>. Try 3 more rounds.
-            </span>
-            <button
-              type="button"
-              onClick={handleRestartAllRounds}
-              className="glass-pill inline-flex items-center gap-1.5 border-[#B9A7E8]/55 px-3 py-1 text-[11px] font-semibold text-[#F5F3FA]"
-            >
-              <RotateCcw className="h-3 w-3 text-[#B9A7E8]" aria-hidden="true" />
-              <span>Try 3 More Rounds</span>
-            </button>
-          </div>
-        )}
+        {/* Desktop 3-Round Keystroke Enrollment vs Mobile OTP-Only Notice */}
+        {supportsKeystroke ? (
+          <>
+            {/* Enrolled speed below 75 WPM friendly retry banner (no partial account created) */}
+            {belowMfbasSpeed !== null && (
+              <div className="glass-tile flex flex-wrap items-center justify-between gap-3 border-[#C4738E]/50 px-4 py-3 text-xs text-[#F5F3FA]">
+                <span>
+                  Your enrolled speed is <strong>{belowMfbasSpeed} WPM</strong>. MFBAS needs{' '}
+                  <strong>75+ WPM</strong>. Try 3 more rounds.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRestartAllRounds}
+                  className="glass-pill inline-flex items-center gap-1.5 border-[#B9A7E8]/55 px-3 py-1 text-[11px] font-semibold text-[#F5F3FA]"
+                >
+                  <RotateCcw className="h-3 w-3 text-[#B9A7E8]" aria-hidden="true" />
+                  <span>Try 3 More Rounds</span>
+                </button>
+              </div>
+            )}
 
-        {/* 3-Round Enrollment Progress Strip */}
-        {ENROLL_SAMPLES > 1 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#07050D]/45 px-3.5 py-2.5 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              {Array.from({ length: ENROLL_SAMPLES }, (_, idx) => {
-                const done = idx < capturedSamples.length;
-                const active = idx === capturedSamples.length;
-                return (
-                  <span
-                    key={idx}
-                    className={`glass-pill inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold ${
-                      done
-                        ? 'border-[#B9A7E8]/60 bg-[#6B4FBB]/45 text-[#F5F3FA]'
-                        : active
-                          ? 'border-[#B9A7E8]/45 text-[#F5F3FA]'
-                          : 'text-[#B9A7E8]/55'
-                    }`}
+            {/* 3-Round Enrollment Progress Strip */}
+            {ENROLL_SAMPLES > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#07050D]/45 px-3.5 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  {Array.from({ length: ENROLL_SAMPLES }, (_, idx) => {
+                    const done = idx < capturedSamples.length;
+                    const active = idx === capturedSamples.length;
+                    return (
+                      <span
+                        key={idx}
+                        className={`glass-pill inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold ${
+                          done
+                            ? 'border-[#B9A7E8]/60 bg-[#6B4FBB]/45 text-[#F5F3FA]'
+                            : active
+                              ? 'border-[#B9A7E8]/45 text-[#F5F3FA]'
+                              : 'text-[#B9A7E8]/55'
+                        }`}
+                      >
+                        {done && <CheckCircle2 className="h-3 w-3 text-[#DCD3FA]" aria-hidden="true" />}
+                        <span>
+                          {done
+                            ? `Round ${idx + 1} (${capturedSamples[idx].wpm} WPM)`
+                            : `Round ${idx + 1}`}
+                        </span>
+                      </span>
+                    );
+                  })}
+                </div>
+                {capturedSamples.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleRestartAllRounds}
+                    className="text-[11px] font-medium text-[#B9A7E8] hover:text-[#F5F3FA]"
                   >
-                    {done && <CheckCircle2 className="h-3 w-3 text-[#DCD3FA]" aria-hidden="true" />}
-                    <span>
-                      {done
-                        ? `Round ${idx + 1} (${capturedSamples[idx].wpm} WPM)`
-                        : `Round ${idx + 1}`}
-                    </span>
-                  </span>
-                );
-              })}
-            </div>
-            {capturedSamples.length > 0 && (
-              <button
-                type="button"
-                onClick={handleRestartAllRounds}
-                className="text-[11px] font-medium text-[#B9A7E8] hover:text-[#F5F3FA]"
-              >
-                Restart 1/{ENROLL_SAMPLES}
-              </button>
+                    Restart 1/{ENROLL_SAMPLES}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Biometric Enrollment Phrase + Running Best-2 Estimate */}
+            <KeystrokePhraseBox
+              idPrefix="register"
+              title="Type the phrase naturally across 3 rounds:"
+              roundLabel={ENROLL_SAMPLES > 1 ? `Round ${currentRound} of ${ENROLL_SAMPLES}` : ''}
+              showEstimate={ENROLL_SAMPLES > 1}
+              keystroke={keystroke}
+              disabled={submitting}
+            />
+          </>
+        ) : (
+          <div className="glass-tile border-[#B9A7E8]/40 p-4 text-xs leading-relaxed text-[#DCD3FA]">
+            {ALLOW_MOBILE_REGISTER ? (
+              <span>
+                Signing up on phone or tablet enrolls you in <strong>OTP ZEN</strong> mode. Add your
+                physical Keystroke profile later from a desktop or laptop Dashboard.
+              </span>
+            ) : (
+              <span>Please register on a desktop or laptop to complete Keystroke enrollment.</span>
             )}
           </div>
         )}
-
-        {/* Biometric Enrollment Phrase + Running Best-2 Estimate */}
-        <KeystrokePhraseBox
-          idPrefix="register"
-          title="Type the phrase naturally across 3 rounds:"
-          roundLabel={ENROLL_SAMPLES > 1 ? `Round ${currentRound} of ${ENROLL_SAMPLES}` : ''}
-          showEstimate={ENROLL_SAMPLES > 1}
-          keystroke={keystroke}
-          disabled={submitting}
-        />
 
         <div className="flex flex-col items-stretch justify-between gap-3 pt-2 sm:flex-row sm:items-center">
           <button
             type="submit"
             data-cursor="Click"
-            disabled={!phraseReady || submitting}
+            disabled={
+              supportsKeystroke
+                ? !phraseReady || submitting
+                : !ALLOW_MOBILE_REGISTER || submitting
+            }
             className="glass-pill inline-flex items-center justify-center gap-2 border-[#B9A7E8]/50 bg-[#6B4FBB]/55 px-6 py-3 font-heading text-xs font-semibold tracking-[0.1em] text-[#F5F3FA] uppercase disabled:cursor-not-allowed disabled:opacity-45"
           >
             <ShieldPlus className="h-4 w-4" aria-hidden="true" />
             <span>
               {submitting
                 ? 'Enrolling...'
-                : isFinalRound
-                  ? 'CREATE PROFILE'
-                  : `NEXT SAMPLE (${currentRound} OF ${ENROLL_SAMPLES})`}
+                : !supportsKeystroke
+                  ? 'CREATE OTP ZEN PROFILE'
+                  : isFinalRound
+                    ? 'CREATE PROFILE'
+                    : `NEXT SAMPLE (${currentRound} OF ${ENROLL_SAMPLES})`}
             </span>
           </button>
 

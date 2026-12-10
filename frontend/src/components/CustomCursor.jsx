@@ -36,7 +36,8 @@ const CustomCursor = memo(function CustomCursor() {
     const dotY = gsap.quickTo(dot, 'y', { duration: 0.14, ease: 'power3.out' });
     const ringX = gsap.quickTo(ring, 'x', { duration: 0.28, ease: 'power3.out' });
     const ringY = gsap.quickTo(ring, 'y', { duration: 0.28, ease: 'power3.out' });
-    const scaleTo = gsap.quickTo(circle, 'scale', { duration: 0.22, ease: 'expo.out' });
+    const scaleXTo = gsap.quickTo(circle, 'scaleX', { duration: 0.22, ease: 'expo.out' });
+    const scaleYTo = gsap.quickTo(circle, 'scaleY', { duration: 0.22, ease: 'expo.out' });
 
     let currentLabel = '';
     let isVisible = false;
@@ -67,7 +68,9 @@ const CustomCursor = memo(function CustomCursor() {
       if (nextLabel !== currentLabel) {
         currentLabel = nextLabel;
         labelEl.textContent = nextLabel;
-        scaleTo(nextLabel ? 2.2 : 1);
+        const targetScale = nextLabel ? 2.2 : 1;
+        scaleXTo(targetScale);
+        scaleYTo(targetScale);
         ring.style.opacity = nextLabel ? '0.45' : '0.85';
       }
     };

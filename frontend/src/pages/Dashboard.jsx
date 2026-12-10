@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
@@ -10,16 +10,24 @@ import {
   KeyRound,
   Lock,
   LogOut,
+  MailCheck,
   RotateCcw,
   Shield,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
+  UserCog,
   X,
 } from 'lucide-react';
+import AnalyticsButton from '../components/AnalyticsButton'; // Opens lazy Biometric Analytics modal
+import AvatarUploader from '../components/AvatarUploader'; // Dashboard profile avatar + rings + dropzone + selfie
 import GlassCard from '../components/GlassCard';
 import KeystrokePhraseBox from '../components/KeystrokePhraseBox';
+import RecentAttemptsList from '../components/RecentAttemptsList';
+
+const AnalyticsWindow = lazy(() => import('../components/AnalyticsWindow')); // Lazy chunk loaded only when clicked
+const EditProfilePanel = lazy(() => import('../components/EditProfilePanel')); // Lazy right-hand slide drawer
 import {
   ENROLL_SAMPLES,
   KEYSTROKE_MATCH_THRESHOLD,
@@ -32,6 +40,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import useKeystroke from '../hooks/useKeystroke';
 import { authApi } from '../services/authApi';
+import { triggerDeviceNotice, useDeviceCapability } from '../utils/device';
 
 const TIER_ICON_MAP = {
   KeyRound,
@@ -40,6 +49,7 @@ const TIER_ICON_MAP = {
   Compass,
   Sparkles,
   Clock,
+  MailCheck,
 };
 
 /**
@@ -53,6 +63,7 @@ export default function Dashboard() {
   const navigate = useNavigate();
   const { user, setUser, clearLocalAuth, logout } = useAuth();
   const { showToast } = useToast();
+  const { supportsKeystroke } = useDeviceCapability();
 
   const [summary, setSummary] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -70,6 +81,9 @@ export default function Dashboard() {
   const [delUsername, setDelUsername] = useState('');
   const [delPassword, setDelPassword] = useState('');
   const [delSubmitting, setDelSubmitting] = useState(false);
+  const [deletingAttempts, setDeletingAttempts] = useState(false);
+  const [analyticsOpen, setAnalyticsOpen] = useState(false); // Controls lazy AnalyticsWindow mount state
+  const [editProfileOpen, setEditProfileOpen] = useState(false); // Controls lazy EditProfilePanel slide drawer
 
   const completedResetWpms = useMemo(() => resetSamples.map((s) => s.wpm), [resetSamples]);
 
@@ -136,7 +150,13 @@ export default function Dashboard() {
 
     const nextSamples = [
       ...resetSamples,
-      { phrase: snap.phrase, wpm: snap.wpm, events: snap.events },
+      // Include totalKeyPresses for encrypted Keystroke ID accuracy analytics
+      {
+        phrase: snap.phrase,
+        wpm: snap.wpm,
+        events: snap.events,
+        totalKeyPresses: snap.totalKeyPresses,
+      },
     ];
 
     if (nextSamples.length < ENROLL_SAMPLES) {
@@ -158,6 +178,7 @@ export default function Dashboard() {
               phrase: nextSamples[0].phrase,
               wpm: nextSamples[0].wpm,
               events: nextSamples[0].events,
+              totalKeyPresses: nextSamples[0].totalKeyPresses,
               challengeNonce: snap.challengeNonce,
             }
           : {
@@ -172,7 +193,11 @@ export default function Dashboard() {
       if (user) {
         saveKnownTier([user.username, user.email], res.tier);
       }
-      setUser((prev) => (prev ? { ...prev, tier: res.tier } : prev));
+      setUser((prev) =>
+        prev
+          ? { ...prev, tier: res.tier, enrollmentStatus: res.enrollmentStatus || 'full' }
+          : prev
+      );
       setShowResetBox(false);
       setResetPassword('');
       setResetSamples([]);
@@ -186,6 +211,20 @@ export default function Dashboard() {
       resetKeystroke.resetKeystrokes();
     } finally {
       setResetSubmitting(false);
+    }
+  };
+
+  const handleDeleteAttempts = async () => {
+    if (deletingAttempts || !(summary?.recentAttempts || []).length) return;
+    setDeletingAttempts(true);
+    try {
+      const res = await authApi.deleteLoginAttempts();
+      setSummary((prev) => (prev ? { ...prev, recentAttempts: [] } : prev));
+      showToast(res.message || 'Your records deleted permanently', 'success');
+    } catch (err) {
+      showToast(err.message || 'Failed to delete login attempt records.', 'error');
+    } finally {
+      setDeletingAttempts(false);
     }
   };
 
@@ -218,61 +257,107 @@ export default function Dashboard() {
   const authMethodRaw =
     summary?.securityStatus?.authMethod || profile?.authMethod || user?.authMethod || 'keystroke';
   const authMethodLabel = authMethodRaw === 'otp_zen' ? 'OTP ZEN' : 'Keystroke Analysis';
+  const enrollmentStatus = profile?.enrollmentStatus || 'full';
+  const isOtpOnlyAccount = enrollmentStatus === 'otp_only' || profile?.tier === 'OTP Only';
   const tierMeta = getTierByName(profile?.tier);
   const TierIcon = TIER_ICON_MAP[tierMeta.icon] || ShieldCheck;
 
   return (
     <div className="space-y-6">
-      {/* Header Welcome Card */}
-      <GlassCard variant="strong" hoverScale={1.02} maxTilt={5} className="glass-sheen-host p-6">
-        <span className="glass-sheen-bar" aria-hidden="true" />
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <div className="mb-1.5 flex flex-wrap items-center gap-2">
-              <span className="glass-pill px-2.5 py-0.5 text-[10px] font-semibold tracking-[0.14em] text-[#B9A7E8] uppercase">
-                {profile?.role || 'USER'}
-              </span>
-              <span className="glass-pill px-2.5 py-0.5 text-[10px] font-semibold tracking-[0.1em] text-[#DCD3FA] uppercase">
-                Method: {authMethodLabel}
-              </span>
-              <span className="inline-flex items-center gap-1 text-xs text-[#B9A7E8]/80">
-                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                MFBAS Session Active
-              </span>
-            </div>
-            <h1 className="font-heading text-2xl font-bold text-[#F5F3FA] sm:text-3xl">
-              Welcome, {profile?.username}
-            </h1>
-            <p className="mt-1 text-xs text-[#B9A7E8]/80">
-              Last verified login:{' '}
-              {profile?.last_login_at
-                ? new Date(profile.last_login_at).toLocaleString()
-                : 'Just now'}
-            </p>
+      {/* Header Welcome Card (contain: layout style prevents contain:paint from clipping Change photo menu) */}
+      <GlassCard
+        variant="strong"
+        hoverScale={1.02}
+        maxTilt={5}
+        style={{ contain: 'layout style' }}
+        className="overflow-visible p-5 sm:p-6"
+      >
+        <span className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]" aria-hidden="true">
+          <span className="glass-sheen-bar" />
+        </span>
+
+        {/* Top status strip + Sign Out */}
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="glass-pill px-2.5 py-0.5 text-[10px] font-semibold tracking-[0.14em] text-[#B9A7E8] uppercase">
+              {profile?.role || 'USER'}
+            </span>
+            <span className="glass-pill px-2.5 py-0.5 text-[10px] font-semibold tracking-[0.1em] text-[#DCD3FA] uppercase">
+              Method: {authMethodLabel}
+            </span>
+            <span className="inline-flex items-center gap-1 text-xs text-[#B9A7E8]/80">
+              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+              MFBAS Session Active
+            </span>
           </div>
 
           <button
             type="button"
             data-cursor="Click"
             onClick={handleLogout}
-            className="glass-pill inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#F5F3FA] hover:border-[#B9A7E8]/55"
+            className="glass-pill inline-flex items-center gap-2 px-4 py-1.5 text-xs font-semibold text-[#F5F3FA] hover:border-[#B9A7E8]/55"
           >
             <LogOut className="h-3.5 w-3.5 text-[#B9A7E8]" aria-hidden="true" />
             <span>Sign Out</span>
           </button>
         </div>
+
+        {/* Main Profile Row: Left Avatar/Dropzone/Rings + Right Welcome & Actions */}
+        <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
+          <AvatarUploader
+            username={profile?.username}
+            onAvatarChanged={(patch) =>
+              setSummary((prev) =>
+                prev ? { ...prev, profile: { ...prev.profile, ...patch } } : prev
+              )
+            }
+          />
+
+          <div className="flex-1 space-y-3 lg:pl-2">
+            <div>
+              <h1 className="font-heading text-2xl font-bold text-[#F5F3FA] sm:text-3xl">
+                Welcome, {profile?.displayName || profile?.username}
+              </h1>
+              {profile?.displayName && (
+                <p className="text-xs font-medium text-[#DCD3FA]/85">@{profile.username}</p>
+              )}
+              {profile?.bio && (
+                <p className="mt-1 max-w-xl text-xs text-[#E5DFF5]/85">{profile.bio}</p>
+              )}
+              <p className="mt-1 text-xs text-[#B9A7E8]/80">
+                Last verified login:{' '}
+                {profile?.last_login_at
+                  ? new Date(profile.last_login_at).toLocaleString()
+                  : 'Just now'}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <AnalyticsButton onClick={() => setAnalyticsOpen(true)} />
+              <button
+                type="button"
+                data-cursor="Edit"
+                onClick={() => setEditProfileOpen(true)}
+                className="glass-pill inline-flex items-center gap-1.5 border-[#B9A7E8]/45 px-3.5 py-2 text-xs font-semibold text-[#F5F3FA] hover:border-[#DCD3FA]/65"
+              >
+                <UserCog className="h-3.5 w-3.5 text-[#B9A7E8]" aria-hidden="true" />
+                <span>Edit profile</span>
+              </button>
+            </div>
+          </div>
+        </div>
       </GlassCard>
 
-      {/* Band Lock + Security Status Grid */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        <GlassCard className="p-5 sm:p-6">
+      {/* Band Lock + Recent Login Attempts Grid */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <GlassCard className="p-5 sm:p-6 lg:col-span-5">
           <div className="mb-4 flex items-center justify-between">
             <span className="text-xs font-medium tracking-[0.12em] text-[#B9A7E8] uppercase">
-              Locked Speed Band
+              {isOtpOnlyAccount ? 'Keystroke Profile Status' : 'Locked Speed Band'}
             </span>
             <span className="glass-pill inline-flex items-center gap-1 px-2.5 py-0.5 text-[10px] font-semibold text-[#F5F3FA]">
               <Lock className="h-3 w-3 text-[#B9A7E8]" aria-hidden="true" />
-              Locked
+              {isOtpOnlyAccount ? 'OTP Only' : 'Locked'}
             </span>
           </div>
 
@@ -285,10 +370,10 @@ export default function Dashboard() {
             </div>
             <div>
               <div className="font-heading text-xl font-bold" style={{ color: tierMeta.accent }}>
-                {profile?.tier}
+                {isOtpOnlyAccount ? 'Pending Desktop Enrollment' : profile?.tier}
               </div>
               <div className="text-xs text-[#F5F3FA]/80">{tierMeta.description}</div>
-              {summary?.profile?.allowedLow && (
+              {!isOtpOnlyAccount && summary?.profile?.allowedLow && (
                 <div className="mt-1 text-[11px] text-[#DCD3FA]/85">
                   Login window:{' '}
                   {summary.profile.allowedHigh
@@ -303,93 +388,107 @@ export default function Dashboard() {
             <div className="glass-tile p-3">
               <div className="text-[#B9A7E8]/75">Enrolled Speed (Best 2)</div>
               <div className="mt-0.5 font-heading text-lg font-bold text-[#F5F3FA]">
-                {loading ? '...' : `${summary?.enrolledWpm || 0} WPM`}
+                {loading
+                  ? '...'
+                  : isOtpOnlyAccount
+                    ? 'OTP ZEN'
+                    : `${summary?.enrolledWpm || 0} WPM`}
               </div>
             </div>
             <div className="glass-tile p-3">
               <div className="text-[#B9A7E8]/75">Rhythm Match Floor</div>
               <div className="mt-0.5 font-heading text-lg font-bold text-[#F5F3FA]">
-                {summary?.securityStatus?.mfaThreshold || KEYSTROKE_MATCH_THRESHOLD}%
+                {isOtpOnlyAccount
+                  ? 'Desktop Only'
+                  : `${summary?.securityStatus?.mfaThreshold || KEYSTROKE_MATCH_THRESHOLD}%`}
               </div>
             </div>
           </div>
         </GlassCard>
 
-        {/* Security Status + Recent Login Attempts */}
-        <GlassCard className="flex flex-col justify-between p-5 sm:p-6">
+        {/* Security Status + Responsive Recent Login Attempts (Latest 10) */}
+        <GlassCard className="flex flex-col justify-between p-5 sm:p-6 lg:col-span-7">
           <div>
-            <div className="mb-3 flex items-center justify-between">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-xs font-medium tracking-[0.12em] text-[#B9A7E8] uppercase">
                 <Activity className="h-3.5 w-3.5" aria-hidden="true" />
                 Recent Login Attempts
               </span>
-              <span className="text-[11px] text-[#B9A7E8]/75">
-                {authMethodLabel} &middot; AES-256-GCM
-              </span>
+              <div className="flex items-center gap-2.5">
+                <span className="text-[11px] text-[#B9A7E8]/75">
+                  {authMethodLabel} &middot; AES-256-GCM
+                </span>
+                <button
+                  type="button"
+                  data-cursor="Click"
+                  aria-label="Delete all recent login attempts permanently"
+                  disabled={deletingAttempts || !(summary?.recentAttempts || []).length}
+                  onClick={handleDeleteAttempts}
+                  className="glass-pill inline-flex items-center gap-1.5 border-[#C4738E]/50 bg-[#4A2034]/60 px-2.5 py-1 text-[11px] font-semibold text-[#F5F3FA] hover:border-[#E8B8C8]/70 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-[#E8B8C8]" aria-hidden="true" />
+                  <span>{deletingAttempts ? 'Deleting...' : 'Delete'}</span>
+                </button>
+              </div>
             </div>
 
-            <div className="max-h-44 space-y-2 overflow-y-auto pr-1">
-              {(summary?.recentAttempts || []).map((att) => (
-                <div
-                  key={att.id}
-                  className="glass-tile flex items-center justify-between gap-2 px-3 py-2 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate font-medium text-[#F5F3FA]">{att.reason}</div>
-                    <div className="text-[10px] text-[#B9A7E8]/70">
-                      IP {att.ip} &middot; {new Date(att.created_at).toLocaleString()}
-                    </div>
-                  </div>
-                  <span
-                    className={`glass-pill shrink-0 px-2 py-0.5 text-[10px] font-semibold ${
-                      att.success ? 'text-[#DCD3FA]' : 'border-[#C4738E]/50 text-[#E8B8C8]'
-                    }`}
-                  >
-                    {att.success ? 'PASS' : 'DENY'}
-                  </span>
-                </div>
-              ))}
-              {!loading && !(summary?.recentAttempts || []).length && (
-                <p className="text-xs text-[#B9A7E8]/70">No recent login attempts logged.</p>
-              )}
-            </div>
+            <RecentAttemptsList attempts={summary?.recentAttempts || []} loading={loading} />
           </div>
         </GlassCard>
       </div>
 
-      {/* Reset Keystroke Analysis (3-Round Re-Enrollment) */}
+      {/* Add or Reset Keystroke Analysis (Desktop / Laptop Only) */}
       <GlassCard className="p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div className="mb-1 flex items-center gap-2">
+            <div className="mb-1 flex flex-wrap items-center gap-2">
               <h2 className="font-heading text-lg font-semibold text-[#F5F3FA]">
-                Reset Keystroke Analysis
+                {isOtpOnlyAccount ? 'Add Keystroke Profile' : 'Reset Keystroke Analysis'}
               </h2>
               <span className="glass-pill px-2.5 py-0.5 text-[10px] font-medium text-[#B9A7E8]">
-                3-Round Re-Enrollment
+                {supportsKeystroke ? '3-Round Enrollment' : 'Available on desktop and laptop'}
               </span>
             </div>
             <p className="text-xs text-[#B9A7E8]/80">
-              Your enrolled speed and band stay locked after login. Re-enroll 3 fresh rounds after
-              password confirmation to recompute your enrolled WPM and band.
+              {isOtpOnlyAccount
+                ? 'Enroll 3 typing rounds on a desktop or laptop to unlock Keystroke Analysis and lock your 5-WPM band.'
+                : 'Your enrolled speed and band stay locked after login. Re-enroll 3 fresh rounds after password confirmation to recompute your enrolled WPM and band.'}
             </p>
           </div>
 
-          <button
-            type="button"
-            data-cursor="Click"
-            onClick={() => {
-              setShowResetBox((v) => !v);
-              setResetSamples([]);
-            }}
-            className="glass-pill inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#F5F3FA]"
-          >
-            <RotateCcw className="h-3.5 w-3.5 text-[#B9A7E8]" aria-hidden="true" />
-            <span>{showResetBox ? 'Cancel Reset' : 'RESET KEYSTROKE ANALYSIS'}</span>
-          </button>
+          <div className="flex flex-col items-start gap-1 sm:items-end">
+            <button
+              type="button"
+              data-cursor="Click"
+              disabled={!supportsKeystroke}
+              onClick={() => {
+                if (!supportsKeystroke) {
+                  triggerDeviceNotice();
+                  return;
+                }
+                setShowResetBox((v) => !v);
+                setResetSamples([]);
+              }}
+              className="glass-pill inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#F5F3FA] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-[#B9A7E8]" aria-hidden="true" />
+              <span>
+                {showResetBox
+                  ? 'Cancel'
+                  : isOtpOnlyAccount
+                    ? 'ADD KEYSTROKE PROFILE'
+                    : 'RESET KEYSTROKE ANALYSIS'}
+              </span>
+            </button>
+            {!supportsKeystroke && (
+              <span className="text-[11px] text-[#B9A7E8]/80">
+                Available on desktop and laptop
+              </span>
+            )}
+          </div>
         </div>
 
-        {showResetBox && (
+        {supportsKeystroke && showResetBox && (
           <form onSubmit={handleResetKeystrokeSubmit} className="mt-5 space-y-4 border-t border-white/10 pt-5">
             <div>
               <label
@@ -529,6 +628,28 @@ export default function Dashboard() {
             </form>
           </GlassCard>
         </div>
+      )}
+      {/* Lazy-Loaded Biometric Analytics Modal (unmounts rAF & canvases cleanly when closed) */}
+      {analyticsOpen && (
+        <Suspense fallback={null}>
+          <AnalyticsWindow onClose={() => setAnalyticsOpen(false)} />
+        </Suspense>
+      )}
+
+      {/* Lazy-Loaded Sliding Edit Profile Drawer */}
+      {editProfileOpen && (
+        <Suspense fallback={null}>
+          <EditProfilePanel
+            profile={profile}
+            enrolledWpm={summary?.enrolledWpm}
+            onProfileUpdated={(patch) =>
+              setSummary((prev) =>
+                prev ? { ...prev, profile: { ...prev.profile, ...patch } } : prev
+              )
+            }
+            onClose={() => setEditProfileOpen(false)}
+          />
+        </Suspense>
       )}
     </div>
   );

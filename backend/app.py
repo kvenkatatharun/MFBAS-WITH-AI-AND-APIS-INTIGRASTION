@@ -15,9 +15,11 @@ from werkzeug.exceptions import HTTPException
 
 from config import Config
 from extensions import limiter
+from routes.analytics import analytics_bp
 from routes.auth import auth_bp
 from routes.dashboard import dashboard_bp
 from routes.otp import otp_bp
+from routes.profile import profile_bp
 from services.notify import warm_mail_workers
 from services.supabase_client import classify_supabase_error, warm_supabase_clients
 
@@ -35,7 +37,8 @@ class JsonLogFormatter(logging.Formatter):
 def create_app() -> Flask:
     app = Flask(__name__)
     app.config["JSON_SORT_KEYS"] = False
-    app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
+    # Raise multipart limit to 6 MB so POST /api/profile/avatar returns clean JSON errors above 5 MB
+    app.config["MAX_CONTENT_LENGTH"] = 6 * 1024 * 1024
     # Never let unhandled route errors bypass JSON/CORS @app.errorhandler(Exception)
     app.config["PROPAGATE_EXCEPTIONS"] = False
 
@@ -58,7 +61,8 @@ def create_app() -> Flask:
         origins=allowed_origins,
         supports_credentials=True,
         allow_headers=["Content-Type", "X-CSRF-Token", "X-Device-Class"],
-        methods=["GET", "POST", "DELETE", "OPTIONS"],
+        # Include PATCH so /api/profile edits succeed cleanly across browsers
+        methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     )
 
     limiter.init_app(app)
@@ -66,6 +70,8 @@ def create_app() -> Flask:
     app.register_blueprint(auth_bp)
     app.register_blueprint(dashboard_bp)
     app.register_blueprint(otp_bp)
+    app.register_blueprint(profile_bp)
+    app.register_blueprint(analytics_bp)
 
     @app.after_request
     def apply_security_headers(response):
@@ -76,6 +82,10 @@ def create_app() -> Flask:
         if Config.COOKIE_SECURE:
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         return response
+
+    @app.errorhandler(413)
+    def handle_payload_too_large(_err):
+        return jsonify({"code": "TOO_LARGE", "message": "Uploaded payload exceeds size limit (5 MB max)."}), 413
 
     @app.errorhandler(429)
     def handle_rate_limit(_err):

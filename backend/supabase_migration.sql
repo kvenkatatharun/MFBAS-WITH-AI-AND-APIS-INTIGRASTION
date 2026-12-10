@@ -110,11 +110,67 @@ alter table public.otp_codes enable row level security;
 -- otp_codes: NO client policies (backend service_role only)
 grant all privileges on table public.otp_codes to service_role;
 
--- 6. Additive mobile/tablet OTP-only enrollment status on profiles ('full' | 'otp_only')
+-- 6. Additive mobile/tablet OTP-only enrollment status & private avatar_path on profiles
 alter table public.profiles
   add column if not exists enrollment_status text default 'full';
 
--- Refresh PostgREST schema cache immediately so Flask sees otp_codes & enrollment_status right away
+alter table public.profiles
+  add column if not exists avatar_path text;
+
+-- ============================================================================
+-- 7. Encrypted Per-Session Keystroke Fingerprint & Analytics History (Service Key Only)
+-- ============================================================================
+
+create table if not exists public.keystroke_sessions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  kind text not null check (kind in ('enroll', 'login')),
+  passed boolean not null,
+  wpm numeric(6, 2) not null,
+  accuracy numeric(5, 2) not null default 100.0,
+  consistency numeric(5, 2) not null default 0.0,
+  payload bytea not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_keystroke_sessions_user_time
+  on public.keystroke_sessions (user_id, created_at desc);
+
+alter table public.keystroke_sessions enable row level security;
+-- keystroke_sessions: NO client policies (backend service_role only)
+grant all privileges on table public.keystroke_sessions to service_role;
+
+-- ============================================================================
+-- 8. Private Storage Bucket 'avatars' (Authenticated users NEVER get public/direct list URLs;
+--    backend reads/writes via service_role and issues 5-min signed URLs only)
+-- ============================================================================
+
+insert into storage.buckets (id, name, public)
+values ('avatars', 'avatars', false)
+on conflict (id) do update set public = false;
+
+-- Refresh PostgREST schema cache immediately so Flask sees new columns & keystroke_sessions
+notify pgrst, 'reload schema';
+
+-- ============================================================================
+-- 9. Additive Editable Profile Metadata & Email-Change OTP Purpose Support
+-- ============================================================================
+
+alter table public.profiles
+  add column if not exists display_name text;
+
+alter table public.profiles
+  add column if not exists bio text;
+
+alter table public.profiles
+  add column if not exists avatar_updated_at timestamptz;
+
+alter table public.otp_codes
+  add column if not exists purpose text not null default 'login';
+
+alter table public.otp_codes
+  add column if not exists target_email text;
+
 notify pgrst, 'reload schema';
 
 -- Scheduled / periodic cleanup of expired OTP codes older than 1 day:

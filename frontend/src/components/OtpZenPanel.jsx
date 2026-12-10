@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   Eye,
@@ -40,9 +41,10 @@ const stepVariants = {
 };
 
 /**
- * OTP ZEN Second Authentication Gateway
- * - Step 1: Shared Email/Username + Password -> GENERATE OTP
- * - Step 2: 5 glass digit boxes (paste allowed), live 5:00 SVG ring, 30s RESEND cooldown, VERIFY
+ * OTP ZEN Authentication Gateway
+ * - Immediate <100ms button feedback -> slides smoothly on 200 without blocking on SMTP
+ * - Polls GET /api/auth/otp/status while queued so delivery failures prompt Resend quickly
+ * - Redirects cleanly to validated redirectTo path (default /auth/dashboard)
  */
 export default function OtpZenPanel({
   identifier,
@@ -51,6 +53,8 @@ export default function OtpZenPanel({
   onPasswordChange,
   onOpenForgot,
   onSwitchToKeystroke,
+  canSwitchToKeystroke = true,
+  redirectTo = '/auth/dashboard',
 }) {
   const navigate = useNavigate();
   const { setUser } = useAuth();
@@ -64,6 +68,7 @@ export default function OtpZenPanel({
   const [requesting, setRequesting] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [resending, setResending] = useState(false);
+  const [deliveryState, setDeliveryState] = useState('idle'); // 'idle' | 'queued' | 'sent' | 'failed'
 
   const [digits, setDigits] = useState(EMPTY_DIGITS);
   const [ttlSeconds, setTtlSeconds] = useState(OTP_TTL_SECONDS);
@@ -79,7 +84,6 @@ export default function OtpZenPanel({
   const firstBoxRef = useRef(null);
   const verifyBusyRef = useRef(false);
 
-  // Focus first OTP digit box smoothly after entering Step 2
   useEffect(() => {
     if (step !== 2) return undefined;
     const t = setTimeout(() => {
@@ -88,7 +92,6 @@ export default function OtpZenPanel({
     return () => clearTimeout(t);
   }, [step]);
 
-  // Live 1s countdown for both OTP expiry ring and resend cooldown button
   useEffect(() => {
     if (step !== 2) return undefined;
     const timer = setInterval(() => {
@@ -97,6 +100,43 @@ export default function OtpZenPanel({
     }, 1000);
     return () => clearInterval(timer);
   }, [step]);
+
+  // Brief non-blocking delivery check only while worker state is 'queued'
+  useEffect(() => {
+    if (step !== 2 || deliveryState !== 'queued' || !identifier.trim()) return undefined;
+    const controller = new AbortController();
+    let tries = 0;
+
+    const interval = setInterval(async () => {
+      tries += 1;
+      if (tries > 10) {
+        clearInterval(interval);
+        return;
+      }
+      try {
+        const res = await authApi.otpStatus(identifier.trim(), { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if (res.deliveryStatus === 'sent') {
+          setDeliveryState('sent');
+          clearInterval(interval);
+        } else if (res.deliveryStatus === 'failed') {
+          setDeliveryState('failed');
+          setResendCooldown(0);
+          const failMsg = res.message || 'We could not send the email. Tap Resend.';
+          setStatusMessage(failMsg);
+          showToast(failMsg, 'error');
+          clearInterval(interval);
+        }
+      } catch {
+        // Ignore transient status abort errors
+      }
+    }, 850);
+
+    return () => {
+      controller.abort();
+      clearInterval(interval);
+    };
+  }, [deliveryState, identifier, showToast, step]);
 
   const goToStep = (nextStep, dir) => {
     setStepDir(dir);
@@ -124,8 +164,8 @@ export default function OtpZenPanel({
       setDigits(EMPTY_DIGITS());
       setOtpLocked(false);
       setVerifySuccess(false);
-      setStatusMessage('Verification code sent to your registered Gmail.');
-      showToast('Check your registered Gmail for your 5-digit OTP ZEN code.', 'success');
+      setDeliveryState(res.deliveryStatus === 'sent' ? 'sent' : 'queued');
+      setStatusMessage('Sending your code to Gmail.');
       goToStep(2, 1);
     } catch (err) {
       setShakeCount((c) => c + 1);
@@ -164,12 +204,14 @@ export default function OtpZenPanel({
 
       setVerifySuccess(true);
       setStatusMessage('OTP ZEN verification passed. Opening Dashboard.');
-      saveKnownTier([res.user.username, res.user.email], res.user.tier);
+      if (res.user?.tier && res.user.tier !== 'OTP Only') {
+        saveKnownTier([res.user.username, res.user.email], res.user.tier);
+      }
       setUser(res.user);
-      showToast(`Welcome back! Signed in via OTP ZEN (${res.user.tier})`, 'success');
+      showToast('Welcome back! Signed in via OTP ZEN.', 'success');
 
       setTimeout(() => {
-        navigate('/auth/dashboard');
+        navigate(redirectTo, { replace: true });
       }, reduced ? 40 : 240);
     } catch (err) {
       setShakeCount((c) => c + 1);
@@ -180,12 +222,10 @@ export default function OtpZenPanel({
       if (err.code === 'OTP_LOCKED') {
         setOtpLocked(true);
       }
-
       if (err.code === 'OTP_EXPIRED') {
         setSecondsLeft(0);
       }
 
-      // Preserve email/password; reset digit boxes cleanly and refocus first digit
       setDigits(EMPTY_DIGITS());
       setTimeout(() => {
         firstBoxRef.current?.focus();
@@ -212,8 +252,9 @@ export default function OtpZenPanel({
       setResendCooldown(cooldown);
       setResendsUsed((n) => n + 1);
       setDigits(EMPTY_DIGITS());
-      setStatusMessage('A fresh 5-digit verification code has been emailed.');
-      showToast('A new code was sent to your Gmail. Previous codes are now invalid.', 'info');
+      setDeliveryState(res.deliveryStatus === 'sent' ? 'sent' : 'queued');
+      setStatusMessage('Sending a fresh 5-digit verification code.');
+      showToast('Sending a fresh OTP ZEN code. Previous codes are now invalid.', 'info');
       firstBoxRef.current?.focus();
     } catch (err) {
       setShakeCount((c) => c + 1);
@@ -235,18 +276,16 @@ export default function OtpZenPanel({
 
   return (
     <div className="space-y-4">
-      {/* Step progress indicator */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="glass-pill inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold tracking-wider text-[#DCD3FA] uppercase">
           <ShieldCheck className="h-3.5 w-3.5 text-[#B9A7E8]" aria-hidden="true" />
           Step {step} of 2 &middot; {step === 1 ? 'Verify Credentials' : 'Enter Your Code'}
         </span>
         <span className="text-[11px] text-[#B9A7E8]/80">
-          Accessible email gateway &middot; No speed test
+          Accessible email gateway &middot; No typing speed check
         </span>
       </div>
 
-      {/* Screen-reader live status announcement */}
       <div className="sr-only" aria-live="polite">
         {statusMessage}
       </div>
@@ -265,8 +304,8 @@ export default function OtpZenPanel({
             style={{ willChange: reduced ? 'opacity' : 'transform, opacity' }}
           >
             <div className="glass-tile p-3.5 text-xs leading-relaxed text-[#DCD3FA]">
-              Prefer not to rush a typing test? Enter your MFBAS account email (or username) and
-              password, then enter the 5-digit verification code sent to your registered Gmail.
+              Enter your MFBAS email (or username) and password to receive a 5-digit verification
+              code via Gmail.
             </div>
 
             <div
@@ -329,10 +368,10 @@ export default function OtpZenPanel({
                 type="submit"
                 data-cursor="Click"
                 disabled={requesting || otpLocked}
-                className="glass-pill inline-flex items-center justify-center gap-2 border-[#B9A7E8]/50 bg-[#6B4FBB]/55 px-7 py-3 font-heading text-xs font-semibold tracking-[0.1em] text-[#F5F3FA] uppercase disabled:opacity-50"
+                className="glass-pill inline-flex items-center justify-center gap-2 border-[#B9A7E8]/50 bg-[#6B4FBB]/55 px-7 py-3 font-heading text-xs font-semibold tracking-[0.1em] text-[#F5F3FA] uppercase active:scale-[0.97] disabled:opacity-50"
               >
                 <Mail className="h-4 w-4" aria-hidden="true" />
-                <span>{requesting ? 'Sending OTP...' : 'GENERATE OTP'}</span>
+                <span>{requesting ? 'Starting OTP...' : 'GENERATE OTP'}</span>
               </button>
 
               <div className="flex items-center gap-4 text-xs">
@@ -365,6 +404,20 @@ export default function OtpZenPanel({
             className="space-y-5"
             style={{ willChange: reduced ? 'opacity' : 'transform, opacity' }}
           >
+            {/* Non-blocking mail delivery badge ("Sending your code..." / "We could not send...") */}
+            {deliveryState === 'queued' && (
+              <div className="glass-tile flex items-center gap-2 border-[#B9A7E8]/35 px-3.5 py-2 text-xs text-[#DCD3FA]">
+                <RefreshCw className="h-3.5 w-3.5 animate-spin text-[#B9A7E8]" aria-hidden="true" />
+                <span>Sending your code... Check your Gmail inbox shortly.</span>
+              </div>
+            )}
+            {deliveryState === 'failed' && (
+              <div className="glass-tile flex items-center gap-2 border-[#C4738E]/55 px-3.5 py-2 text-xs text-[#E8B8C8]">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#E8B8C8]" aria-hidden="true" />
+                <span>We could not send the email. Tap Resend.</span>
+              </div>
+            )}
+
             <div
               className={`glass-tile p-4 transition-transform duration-300 ${
                 verifySuccess ? '-translate-y-0.5 border-[#B9A7E8]/70 bg-[#6B4FBB]/25' : ''
@@ -449,13 +502,15 @@ export default function OtpZenPanel({
                   <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Back</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={onSwitchToKeystroke}
-                  className="font-medium text-[#F5F3FA] hover:text-[#B9A7E8]"
-                >
-                  Use a different method
-                </button>
+                {canSwitchToKeystroke && (
+                  <button
+                    type="button"
+                    onClick={onSwitchToKeystroke}
+                    className="font-medium text-[#F5F3FA] hover:text-[#B9A7E8]"
+                  >
+                    Use a different method
+                  </button>
+                )}
               </div>
             </div>
           </motion.div>

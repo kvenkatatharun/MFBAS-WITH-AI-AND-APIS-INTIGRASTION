@@ -23,6 +23,7 @@ from routes.auth import (
     _record_attempt,
     _set_session_cookies,
 )
+from services.analytics import invalidate_analytics_cache
 from services.device import classify_device, format_attempt_reason
 from services.notify import (
     get_otp_delivery_status,
@@ -79,10 +80,10 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
 
 
 def _resolve_profile(admin, identifier: str):
-    """Fetches profile + email + enrollment_status in a single round trip."""
+    """Fetches profile + email + enrollment_status + avatar_path + edit metadata in a single round trip."""
     ident = identifier.strip()
     query = admin.table("profiles").select(
-        "id,username,email,role,tier,tier_locked,enrollment_status,session_version,last_login_at,created_at"
+        "id,username,display_name,bio,email,role,tier,tier_locked,enrollment_status,avatar_path,avatar_updated_at,session_version,last_login_at,created_at"
     )
     if "@" in ident:
         res = query.eq("email", ident.lower()).limit(1).execute()
@@ -182,7 +183,17 @@ def cleanup_expired_otp_codes(admin) -> int:
 
 def _invalidate_active_codes(admin, user_id: str, now_iso: str) -> None:
     try:
-        admin.table("otp_codes").update({"used_at": now_iso}).eq("user_id", user_id).is_("used_at", "null").execute()
+        rows = (
+            admin.table("otp_codes")
+            .select("id,purpose,used_at")
+            .eq("user_id", user_id)
+            .is_("used_at", "null")
+            .limit(20)
+            .execute()
+        ).data or []
+        for r in rows:
+            if r.get("purpose") != "email_change" and r.get("id"):
+                admin.table("otp_codes").update({"used_at": now_iso}).eq("id", r["id"]).execute()
     except Exception as exc:
         current_app.logger.warning(f"otp_invalidate_prior_skipped: {type(exc).__name__}")
 
@@ -229,6 +240,7 @@ def _issue_and_send_otp(
             .insert(
                 {
                     "user_id": user_id,
+                    "purpose": OTP_PURPOSE_LOGIN,
                     "code_hash": code_hash,
                     "expires_at": expires_iso,
                     "attempts": 0,
@@ -304,10 +316,19 @@ def otp_request():
     ip = _client_ip()
     device_class = classify_device(request)
     identifier = data.identifier.strip()
+    email_hint = identifier.lower() if "@" in identifier else None
 
+    def _run_pw(target_email: str):
+        ts = time.perf_counter()
+        ok_pw = verify_user_password(target_email, data.password)
+        return ok_pw, round((time.perf_counter() - ts) * 1000.0, 1)
+
+    # Wave 1: profile lookup + (when identifier is an email) GoTrue password check in parallel
     t_prof0 = time.perf_counter()
+    f_prof = _CHECK_POOL.submit(_resolve_profile, admin, identifier)
+    f_pw_early = _CHECK_POOL.submit(_run_pw, email_hint) if email_hint else None
     try:
-        profile = _resolve_profile(admin, identifier)
+        profile = f_prof.result()
     except Exception as exc:
         status, err_code, msg = classify_supabase_error(
             exc, default_code="DATABASE_ERROR", default_message="Unable to look up account."
@@ -333,22 +354,22 @@ def otp_request():
         _record_attempt(admin, None, ip, False, format_attempt_reason("INVALID_CREDENTIALS", device_class))
         return _error(401, "INVALID_CREDENTIALS", "Invalid credentials.")
 
-    # Run password verification + DB lockout/quota reads concurrently
+    # Wave 2: concurrent lockout + recent OTP reads (plus password check if username login)
     hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-
-    def _run_pw():
-        ts = time.perf_counter()
-        ok_pw = verify_user_password(profile["email"], data.password)
-        return ok_pw, round((time.perf_counter() - ts) * 1000.0, 1)
 
     def _run_db_checks():
         ts = time.perf_counter()
-        counts = _fetch_lockout_counts(admin, user_id, ip)
-        recent = _count_otp_rows_since(admin, user_id, hour_ago)
-        return counts, recent, round((time.perf_counter() - ts) * 1000.0, 1)
+        f_cnt = _CHECK_POOL.submit(_fetch_lockout_counts, admin, user_id, ip)
+        f_rec = _CHECK_POOL.submit(_count_otp_rows_since, admin, user_id, hour_ago)
+        counts_res = f_cnt.result()
+        recent_res = f_rec.result()
+        return counts_res, recent_res, round((time.perf_counter() - ts) * 1000.0, 1)
 
     t_par0 = time.perf_counter()
-    f_pw = _CHECK_POOL.submit(_run_pw)
+    if f_pw_early is not None and str(profile.get("email") or "").lower() == email_hint:
+        f_pw = f_pw_early
+    else:
+        f_pw = _CHECK_POOL.submit(_run_pw, profile["email"])
     f_db = _CHECK_POOL.submit(_run_db_checks)
 
     pw_ok, t_pw_ms = f_pw.result()
@@ -598,10 +619,10 @@ def otp_verify():
     try:
         otp_res = (
             admin.table("otp_codes")
-            .select("id,user_id,code_hash,expires_at,attempts,used_at,created_at")
+            .select("id,user_id,purpose,code_hash,expires_at,attempts,used_at,created_at")
             .eq("user_id", user_id)
             .order("created_at", desc=True)
-            .limit(1)
+            .limit(10)
             .execute()
         )
     except Exception as exc:
@@ -610,7 +631,7 @@ def otp_verify():
         )
         return _error(status, err_code, msg)
 
-    row = (otp_res.data or [None])[0]
+    row = next((r for r in (otp_res.data or []) if r.get("purpose") != "email_change"), None)
     if not row or row.get("used_at") is not None:
         return _error(
             422,
@@ -716,6 +737,7 @@ def otp_verify():
 
     profile["last_login_at"] = now_iso
     _record_attempt(admin, user_id, ip, True, format_attempt_reason("VERIFIED_OTP_ZEN", device_class))
+    invalidate_analytics_cache(user_id)
     session_jwt, csrf_token = issue_session_tokens(profile, auth_method="otp_zen")
 
     resp = make_response(
@@ -726,11 +748,15 @@ def otp_verify():
                 "user": {
                     "id": profile["id"],
                     "username": profile["username"],
+                    "displayName": profile.get("display_name") or "",
+                    "bio": profile.get("bio") or "",
                     "email": profile["email"],
                     "role": profile["role"],
                     "tier": profile["tier"],
                     "tier_locked": profile["tier_locked"],
                     "enrollmentStatus": enrollment_status,
+                    "avatarPath": profile.get("avatar_path"),
+                    "avatarUpdatedAt": profile.get("avatar_updated_at"),
                     "enrolledWpm": round(enrolled_wpm_val, 1),
                     "bandStart": band_start_val,
                     "bandEnd": band_end_val,

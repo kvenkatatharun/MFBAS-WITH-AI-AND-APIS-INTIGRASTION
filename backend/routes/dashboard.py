@@ -21,6 +21,12 @@ from routes.auth import (
     consume_challenge_nonce,
     validate_and_enroll_samples,
 )
+from services.analytics import (
+    clear_enroll_sessions,
+    invalidate_analytics_cache,
+    save_keystroke_session_async,
+)
+from services.avatar import delete_avatar_object_best_effort
 from services.crypto import encode_pg_bytea, encrypt_template
 from services.device import is_keystroke_capable
 from services.notify import send_account_deleted_email, send_keystroke_reset_email
@@ -96,11 +102,15 @@ def summary():
                 "profile": {
                     "id": user["id"],
                     "username": user["username"],
+                    "displayName": user.get("display_name") or "",
+                    "bio": user.get("bio") or "",
                     "email": user["email"],
                     "role": user["role"],
                     "tier": user["tier"],
                     "tier_locked": user["tier_locked"],
                     "enrollmentStatus": enrollment_status,
+                    "avatarPath": user.get("avatar_path"),
+                    "avatarUpdatedAt": user.get("avatar_updated_at"),
                     "bandStart": band_start_val,
                     "bandEnd": band_end_val,
                     "allowedLow": allowed_low_val,
@@ -185,6 +195,19 @@ def reset_keystroke():
         )
         return _error(status, code, msg)
 
+    # Clear previous enrollment curves (preserving login history), then persist 3 fresh enroll sessions
+    clear_enroll_sessions(admin, user["id"])
+    for sample_item in enroll_res.get("sample_items", []):
+        save_keystroke_session_async(
+            admin,
+            user_id=user["id"],
+            kind="enroll",
+            passed=True,
+            events=sample_item["events"],
+            total_key_presses=sample_item.get("total_key_presses"),
+            wpm=sample_item["wpm"],
+        )
+
     # Non-blocking background keystroke reset confirmation
     send_keystroke_reset_email(user, {"ip": request.remote_addr or "", "tier": new_tier, "enrolled_wpm": round(enrolled_wpm, 1), "band_start": enroll_res["band_start"], "band_end": enroll_res["band_end"]})
 
@@ -193,6 +216,7 @@ def reset_keystroke():
             {
                 "message": f"Keystroke pattern reset. New locked band: {new_tier} ({round(enrolled_wpm, 1)} WPM)",
                 "tier": new_tier,
+                "enrollmentStatus": "full",
                 "enrolledWpm": round(enrolled_wpm, 1),
                 "bandStart": enroll_res["band_start"],
                 "bandEnd": enroll_res["band_end"],
@@ -232,8 +256,12 @@ def delete_account():
     admin = get_admin_client()
     user_id = user["id"]
 
+    # Remove avatar object from private Storage FIRST, then cascade/delete DB rows and Auth user
+    delete_avatar_object_best_effort(admin, user_id, user.get("avatar_path"))
+
     cleanup_steps = (
         ("keystroke_templates", lambda: admin.table("keystroke_templates").delete().eq("user_id", user_id).execute()),
+        ("keystroke_sessions", lambda: admin.table("keystroke_sessions").delete().eq("user_id", user_id).execute()),
         ("otp_codes", lambda: admin.table("otp_codes").delete().eq("user_id", user_id).execute()),
         ("login_attempts", lambda: admin.table("login_attempts").delete().eq("user_id", user_id).execute()),
         ("password_resets", lambda: admin.table("password_resets").delete().eq("user_id", user_id).execute()),
@@ -254,8 +282,30 @@ def delete_account():
             return _error(status, code, msg)
 
     revoke_session_token(request.cookies.get(Config.SESSION_COOKIE_NAME))
+    invalidate_analytics_cache(user_id)
     # Non-blocking background account-deleted confirmation
     send_account_deleted_email(user, {"ip": request.remote_addr or ""})
     resp = make_response(jsonify({"message": "Account deleted"}), 200)
     _clear_session_cookies(resp)
     return resp
+
+
+@dashboard_bp.delete("/login-attempts")
+@limiter.limit("20 per hour")
+@auth_required(require_csrf=True)
+def delete_login_attempts():
+    """Permanently deletes all login_attempts rows belonging to the authenticated user."""
+    user = g.current_user
+    admin = get_admin_client()
+    try:
+        admin.table("login_attempts").delete().eq("user_id", user["id"]).execute()
+    except Exception as exc:
+        current_app.logger.error(f"login_attempts_delete_failed: {type(exc).__name__}")
+        status, code, msg = classify_supabase_error(
+            exc,
+            default_code="DELETE_FAILED",
+            default_message="Failed to permanently delete login attempt records.",
+        )
+        return _error(status, code, msg)
+
+    return jsonify({"message": "Your records deleted permanently"}), 200

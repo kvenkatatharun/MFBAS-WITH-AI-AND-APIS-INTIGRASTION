@@ -70,6 +70,17 @@ class _OtpFakeQuery:
         self._mode = "insert"
         return self
 
+    def upsert(self, row, **_kwargs):
+        rows = self.store.setdefault(self.table_name, [])
+        uid = row.get("user_id")
+        for existing in rows:
+            if existing.get("user_id") == uid:
+                existing.update(row)
+                self._inserted = [dict(existing)]
+                self._mode = "insert"
+                return self
+        return self.insert(row)
+
     def update(self, patch):
         self._mode = "update"
         self._patch = dict(patch)
@@ -129,6 +140,9 @@ class _OtpFakeAdmin:
 
     def table(self, name):
         return _OtpFakeQuery(name, self.store)
+
+    def create_user(self, _payload):
+        return type("Created", (), {"user": type("User", (), {"id": "u-mobile-new-1"})()})()
 
     def delete_user(self, uid):
         self.deleted_auth_ids.append(uid)
@@ -441,3 +455,264 @@ def test_otp_lockout_after_repeated_failures_and_delete_account_cleanup(app_clie
     assert store["login_attempts"] == []
     assert store["profiles"] == []
     assert fake_admin.deleted_auth_ids == ["u-otp-1"]
+
+
+def test_async_otp_delivery_failure_marks_status_and_invalidates_code(app_client, monkeypatch):
+    store, _admin, _sent = _setup_mail_and_store(monkeypatch)
+    notify._OTP_STATUS.clear()
+
+    def failing_send(_to, _sub, _html, _txt):
+        raise RuntimeError("Transient SMTP disconnect")
+
+    monkeypatch.setattr(notify, "send_email", failing_send)
+
+    res = app_client.post(
+        "/api/auth/otp/request",
+        json={"identifier": "zenuser@example.com", "password": "ValidPass123"},
+    )
+    assert res.status_code == 200
+    assert res.get_json()["deliveryStatus"] == "queued"
+
+    # Wait briefly for fast 2-retry worker backoff (0.35s + 0.75s = ~1.15s) to finish failing
+    time.sleep(1.35)
+
+    status_res = app_client.get("/api/auth/otp/status?identifier=zenuser@example.com")
+    assert status_res.status_code == 200
+    s_json = status_res.get_json()
+    assert s_json["deliveryStatus"] == "failed"
+    assert "Tap Resend" in s_json["message"]
+    assert store["otp_codes"][0]["used_at"] is not None
+
+
+def test_login_email_tidy_and_bulletproof_links():
+    subj, html_body, text_body = email_templates.build_login_email(
+        {
+            "username": "zenuser",
+            "tier": "Guardian",
+            "enrollment_status": "full",
+        },
+        {
+            "ip": "198.51.100.7",
+            "user_agent": "Mozilla/5.0 (iPad; CPU OS 17_2 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1",
+            "device_class": "tablet",
+            "band_start": 85,
+            "band_end": 90,
+            "auth_method": "otp_zen",
+        },
+    )
+    assert "Welcome back, zenuser" in subj
+    assert html_body.count("Locked Band") == 1
+    assert "Verified Band" not in html_body
+    assert "Verified by" in html_body
+    assert "Email OTP" in html_body
+    assert "Tablet - Apple Safari on iPadOS" in html_body
+    assert "/auth/login?forgot=1" in html_body
+    assert "/auth/dashboard" in html_body
+    assert "min-height:44px" in html_body
+    assert "Verified by: Email OTP" in text_body
+
+
+def test_device_enforcement_and_mobile_otp_only_registration_then_desktop_upgrade(app_client, monkeypatch):
+    from tests.test_auth_rules import _sample_for_wpm
+
+    store, _admin, sent_emails = _setup_mail_and_store(monkeypatch)
+    monkeypatch.setattr(Config, "ALLOW_MOBILE_REGISTER", True)
+    monkeypatch.setattr(
+        auth_routes,
+        "verify_user_password",
+        lambda email, pw: email == "mob@example.com" and pw == "StrongPass9",
+    )
+    monkeypatch.setattr(
+        otp_routes,
+        "verify_user_password",
+        lambda email, pw: email == "mob@example.com" and pw == "StrongPass9",
+    )
+    monkeypatch.setattr(
+        dash_routes,
+        "verify_user_password",
+        lambda email, pw: email == "mob@example.com" and pw == "StrongPass9",
+    )
+
+    mobile_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"
+    desktop_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"
+
+    # 1. Keystroke login blocked on mobile UA and iPadOS tablet X-Device-Class header
+    r_mob_ks = app_client.post(
+        "/api/auth/login",
+        headers={"User-Agent": mobile_ua},
+        json={},
+    )
+    assert r_mob_ks.status_code == 403
+    assert r_mob_ks.get_json()["code"] == "KEYSTROKE_DESKTOP_ONLY"
+
+    r_tab_ks = app_client.post(
+        "/api/auth/login",
+        headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "X-Device-Class": "tablet"},
+        json={},
+    )
+    assert r_tab_ks.status_code == 403
+    assert r_tab_ks.get_json()["code"] == "KEYSTROKE_DESKTOP_ONLY"
+
+    # 2. Mobile registration succeeds as otp_only without keystroke template
+    r_mob_reg = app_client.post(
+        "/api/auth/register",
+        headers={"User-Agent": mobile_ua, "X-Device-Class": "mobile"},
+        json={
+            "role": "USER",
+            "username": "mobuser",
+            "email": "mob@example.com",
+            "password": "StrongPass9",
+            "otpOnly": True,
+        },
+    )
+    assert r_mob_reg.status_code == 201
+    assert r_mob_reg.get_json()["enrollmentStatus"] == "otp_only"
+    assert store["profiles"][-1]["enrollment_status"] == "otp_only"
+    assert len(store["keystroke_templates"]) == 1  # No new template created
+
+    time.sleep(0.08)
+    assert "Add your Keystroke profile later from a desktop or laptop" in sent_emails[-1]["html"]
+
+    # 3. Attempting Keystroke login on desktop for an otp_only user returns KEYSTROKE_DESKTOP_ONLY
+    sample_events, rhythm = _sample_for_wpm(Config.ENROLLMENT_PHRASE, target_wpm=80.0, seed=41)
+    ch_nonce = app_client.get("/api/auth/challenge").get_json()["challengeNonce"]
+    r_otp_only_ks = app_client.post(
+        "/api/auth/login",
+        headers={"User-Agent": desktop_ua, "X-Device-Class": "desktop"},
+        json={
+            "identifier": "mobuser",
+            "password": "StrongPass9",
+            "phrase": Config.ENROLLMENT_PHRASE,
+            "events": sample_events,
+            "challengeNonce": ch_nonce,
+        },
+    )
+    assert r_otp_only_ks.status_code == 403
+    assert r_otp_only_ks.get_json()["code"] == "KEYSTROKE_DESKTOP_ONLY"
+    assert "OTP ZEN, or add your Keystroke profile from a desktop" in r_otp_only_ks.get_json()["message"]
+
+    # 4. Mobile OTP ZEN login succeeds & logs device suffix + opens Dashboard
+    req_otp = app_client.post(
+        "/api/auth/otp/request",
+        headers={"User-Agent": mobile_ua, "X-Device-Class": "mobile"},
+        json={"identifier": "mobuser", "password": "StrongPass9"},
+    )
+    assert req_otp.status_code == 200
+    time.sleep(0.08)
+    code = _extract_code_from_email(sent_emails[-1])
+
+    ver_otp = app_client.post(
+        "/api/auth/otp/verify",
+        headers={"User-Agent": mobile_ua, "X-Device-Class": "mobile"},
+        json={"identifier": "mobuser", "code": code},
+    )
+    assert ver_otp.status_code == 200
+    csrf_tok = ver_otp.get_json()["csrfToken"]
+    assert any(a["reason"] == "VERIFIED_OTP_ZEN__MOBILE" for a in store["login_attempts"])
+
+    # 5. Mobile Dashboard cannot reset/enroll keystrokes; Desktop CAN enroll & upgrade to 'full'
+    r1, _ = _sample_for_wpm(Config.ENROLLMENT_PHRASE, target_wpm=81.0, seed=51, pattern=rhythm)
+    r2, _ = _sample_for_wpm(Config.ENROLLMENT_PHRASE, target_wpm=83.0, seed=52, pattern=rhythm)
+    r3, _ = _sample_for_wpm(Config.ENROLLMENT_PHRASE, target_wpm=84.0, seed=53, pattern=rhythm)
+    ch1 = app_client.get("/api/auth/challenge").get_json()["challengeNonce"]
+    mob_reset = app_client.post(
+        "/api/dashboard/reset-keystroke",
+        headers={"User-Agent": mobile_ua, "X-Device-Class": "mobile", "X-CSRF-Token": csrf_tok},
+        json={
+            "password": "StrongPass9",
+            "samples": [
+                {"phrase": Config.ENROLLMENT_PHRASE, "events": r1},
+                {"phrase": Config.ENROLLMENT_PHRASE, "events": r2},
+                {"phrase": Config.ENROLLMENT_PHRASE, "events": r3},
+            ],
+            "challengeNonce": ch1,
+        },
+    )
+    assert mob_reset.status_code == 403
+    assert mob_reset.get_json()["code"] == "KEYSTROKE_DESKTOP_ONLY"
+
+    ch2 = app_client.get("/api/auth/challenge").get_json()["challengeNonce"]
+    desk_reset = app_client.post(
+        "/api/dashboard/reset-keystroke",
+        headers={"User-Agent": desktop_ua, "X-Device-Class": "desktop", "X-CSRF-Token": csrf_tok},
+        json={
+            "password": "StrongPass9",
+            "samples": [
+                {"phrase": Config.ENROLLMENT_PHRASE, "events": r1},
+                {"phrase": Config.ENROLLMENT_PHRASE, "events": r2},
+                {"phrase": Config.ENROLLMENT_PHRASE, "events": r3},
+            ],
+            "challengeNonce": ch2,
+        },
+    )
+    assert desk_reset.status_code == 200
+    assert desk_reset.get_json()["enrollmentStatus"] == "full"
+    assert store["profiles"][-1]["enrollment_status"] == "full"
+
+    # Keystroke login now succeeds on desktop cleanly!
+    sample_pass, _ = _sample_for_wpm(Config.ENROLLMENT_PHRASE, target_wpm=82.0, seed=54, pattern=rhythm)
+    ch3 = app_client.get("/api/auth/challenge").get_json()["challengeNonce"]
+    ks_pass = app_client.post(
+        "/api/auth/login",
+        headers={"User-Agent": desktop_ua, "X-Device-Class": "desktop"},
+        json={
+            "identifier": "mobuser",
+            "password": "StrongPass9",
+            "phrase": Config.ENROLLMENT_PHRASE,
+            "events": sample_pass,
+            "challengeNonce": ch3,
+        },
+    )
+    assert ks_pass.status_code == 200
+    assert ks_pass.get_json()["user"]["authMethod"] == "keystroke"
+    assert any(a["reason"] == "KEYSTROKE_DESKTOP_ONLY__MOBILE" for a in store["login_attempts"])
+
+
+def test_quiet_session_probe_avoids_anonymous_401(app_client, monkeypatch):
+    _setup_mail_and_store(monkeypatch)
+    anon_session = app_client.get("/api/auth/session")
+    assert anon_session.status_code == 200
+    assert anon_session.get_json() == {"authenticated": False, "csrfToken": "", "user": None}
+
+    anon_me = app_client.get("/api/auth/me")
+    assert anon_me.status_code == 401
+
+
+def test_delete_login_attempts_clears_only_current_users_rows(app_client, monkeypatch):
+    store, _admin, sent_emails = _setup_mail_and_store(monkeypatch)
+    # Add another user's row to verify isolation
+    store["login_attempts"].append(
+        {
+            "id": "other-att-1",
+            "user_id": "other-user-999",
+            "ip": "203.0.113.2",
+            "success": True,
+            "reason": "VERIFIED__DESKTOP",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+
+    # Unauthenticated request must fail
+    assert app_client.delete("/api/dashboard/login-attempts").status_code == 401
+
+    app_client.post(
+        "/api/auth/otp/request",
+        json={"identifier": "zenuser@example.com", "password": "ValidPass123"},
+    )
+    time.sleep(0.08)
+    code = _extract_code_from_email(sent_emails[0])
+    v_res = app_client.post(
+        "/api/auth/otp/verify",
+        json={"identifier": "zenuser@example.com", "code": code},
+    )
+    csrf_tok = v_res.get_json()["csrfToken"]
+    assert any(a["user_id"] == "u-otp-1" for a in store["login_attempts"])
+
+    del_att = app_client.delete(
+        "/api/dashboard/login-attempts",
+        headers={"X-CSRF-Token": csrf_tok},
+    )
+    assert del_att.status_code == 200
+    assert "deleted permanently" in del_att.get_json()["message"]
+    assert all(a["user_id"] != "u-otp-1" for a in store["login_attempts"])
+    assert any(a["user_id"] == "other-user-999" for a in store["login_attempts"])

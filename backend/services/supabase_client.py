@@ -11,6 +11,7 @@ import httpx
 from supabase import Client, ClientOptions, create_client
 
 from config import Config
+from services.avatar import ensure_private_avatars_bucket
 
 logger = logging.getLogger("mfbas.supabase")
 
@@ -39,7 +40,7 @@ def get_admin_client() -> Client:
 
 
 def warm_supabase_clients() -> None:
-    """Pre-initializes admin client & opens keepalive sockets at Flask startup."""
+    """Pre-initializes admin client, opens keepalive sockets, and ensures private avatars bucket at startup."""
     if not Config.SUPABASE_URL or not Config.SUPABASE_SECRET_KEY:
         return
     try:
@@ -49,6 +50,8 @@ def warm_supabase_clients() -> None:
             f"{Config.SUPABASE_URL.rstrip('/')}/auth/v1/health",
             headers={"apikey": Config.SUPABASE_SECRET_KEY},
         )
+        # Ensure private Storage bucket 'avatars' exists on startup
+        ensure_private_avatars_bucket(admin)
     except Exception as exc:
         logger.warning(f"supabase_warmup_skipped reason={type(exc).__name__}")
 
@@ -89,17 +92,23 @@ def classify_supabase_error(exc: Exception, default_code: str = "DATABASE_ERROR"
                 "SCHEMA_NOT_READY",
                 "OTP table 'otp_codes' is missing. Run the otp_codes SQL block from backend/supabase_migration.sql in your Supabase SQL Editor.",
             )
+        if "keystroke_sessions" in err_str:
+            return (
+                503,
+                "SCHEMA_NOT_READY",
+                "Analytics table 'keystroke_sessions' is missing. Run the updated backend/supabase_migration.sql in your Supabase SQL Editor.",
+            )
         return (
             503,
             "SCHEMA_NOT_READY",
             "Supabase tables are missing. Run backend/supabase_migration.sql in your Supabase SQL Editor first.",
         )
 
-    if "42703" in err_str or "enrollment_status" in err_str:
+    if any(col in err_str for col in ("42703", "enrollment_status", "avatar_path", "display_name", "avatar_updated_at", "target_email")):
         return (
             503,
             "SCHEMA_NOT_READY",
-            "Column 'enrollment_status' is missing on profiles. Run the updated backend/supabase_migration.sql in your Supabase SQL Editor.",
+            "Required profile/OTP columns are missing. Run the updated backend/supabase_migration.sql in your Supabase SQL Editor.",
         )
 
     if "42501" in err_str or "permission denied for table" in err_str:

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Eye, EyeOff, KeyRound, LogIn, Mail, Sparkles, X } from 'lucide-react';
 import GatewaySwitch from '../components/GatewaySwitch';
@@ -8,6 +8,7 @@ import KeystrokePhraseBox from '../components/KeystrokePhraseBox';
 import OtpZenPanel from '../components/OtpZenPanel';
 import {
   getAllowedLoginRange,
+  getSafeRedirectTarget,
   lookupKnownTier,
   saveKnownTier,
 } from '../config/rules';
@@ -15,6 +16,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import useKeystroke from '../hooks/useKeystroke';
 import { authApi } from '../services/authApi';
+import { triggerDeviceNotice, useDeviceCapability } from '../utils/device';
 
 const KEYSTROKE_RETRY_CODES = new Set([
   'PATTERN_MISMATCH',
@@ -38,11 +40,13 @@ const FRIENDLY_FALLBACKS = {
  * - Preserves username and password on keystroke errors; clears & refocuses only typing box
  * - Surfaces gentle tip after 3 consecutive PATTERN_MISMATCH attempts
  */
-export default function Login() {
+export default function Login({ initialForgot = false }) {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { setUser } = useAuth();
   const { showToast } = useToast();
   const reduced = useReducedMotion();
+  const { supportsKeystroke } = useDeviceCapability();
 
   const [gateway, setGateway] = useState('keystroke');
   const [identifier, setIdentifier] = useState('');
@@ -54,10 +58,36 @@ export default function Login() {
   const [measuredHeight, setMeasuredHeight] = useState('auto');
   const heightContentRef = useRef(null);
 
-  // Forgot password glass modal state
-  const [forgotOpen, setForgotOpen] = useState(false);
+  // Supports /auth/login?forgot=1 and /auth/forgot-password links seamlessly across devices
+  const forgotFromQuery = searchParams.get('forgot') === '1';
+  const [manualForgotOpen, setManualForgotOpen] = useState(initialForgot);
+  const forgotOpen = manualForgotOpen || forgotFromQuery;
   const [forgotEmail, setForgotEmail] = useState('');
   const [sendingReset, setSendingReset] = useState(false);
+
+  // Allow-listed post-login destination for ?next=/auth/dashboard email links
+  const redirectTo = useMemo(
+    () => getSafeRedirectTarget(searchParams.get('next'), '/auth/dashboard'),
+    [searchParams]
+  );
+
+  // Phones & tablets use OTP ZEN as the sole default gateway
+  const effectiveGateway = supportsKeystroke ? gateway : 'otp_zen';
+
+  const openForgotModal = () => setManualForgotOpen(true);
+  const closeForgotModal = () => {
+    setManualForgotOpen(false);
+    if (forgotFromQuery) {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete('forgot');
+          return next;
+        },
+        { replace: true }
+      );
+    }
+  };
 
   const knownTier = useMemo(() => lookupKnownTier(identifier), [identifier]);
   const bandRange = useMemo(() => getAllowedLoginRange(knownTier), [knownTier]);
@@ -70,8 +100,7 @@ export default function Login() {
   // Smoothly animate container height when switching between Keystroke and OTP ZEN without layout thrash
   useLayoutEffect(() => {
     const el = heightContentRef.current;
-    if (!el || reduced) {
-      setMeasuredHeight('auto');
+    if (!el || reduced || !supportsKeystroke) {
       return undefined;
     }
     const ro = new ResizeObserver((entries) => {
@@ -82,7 +111,7 @@ export default function Login() {
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [gateway, reduced]);
+  }, [effectiveGateway, reduced, supportsKeystroke]);
 
   const handleIdentifierChange = (val) => {
     setIdentifier(val);
@@ -93,6 +122,12 @@ export default function Login() {
 
   const handleLogin = async (event) => {
     event.preventDefault();
+    if (!supportsKeystroke) {
+      triggerDeviceNotice();
+      setGateway('otp_zen');
+      return;
+    }
+
     const snap = await keystroke.getSnapshot();
 
     setSubmitting(true);
@@ -103,6 +138,8 @@ export default function Login() {
         phrase: snap.phrase,
         wpm: snap.wpm,
         events: snap.events,
+        // Forward key press count for encrypted Biometric Analytics history
+        totalKeyPresses: snap.totalKeyPresses,
         challengeNonce: snap.challengeNonce,
       });
 
@@ -112,12 +149,20 @@ export default function Login() {
       setSubmitting(false);
 
       showToast(`Welcome back! Band verified: ${res.user.tier}`, 'success');
-      navigate('/auth/dashboard');
+      navigate(redirectTo, { replace: true });
     } catch (err) {
       setSubmitting(false);
       setKeystrokeShake((c) => c + 1);
       const friendlyMsg = err.message || FRIENDLY_FALLBACKS[err.code] || 'Verification failed.';
       showToast(friendlyMsg, 'error');
+
+      if (err.code === 'KEYSTROKE_DESKTOP_ONLY') {
+        if (err.message?.includes('OTP ZEN, or add')) {
+          setGateway('otp_zen');
+        } else {
+          triggerDeviceNotice();
+        }
+      }
 
       if (err.code === 'PATTERN_MISMATCH') {
         const nextFails = consecutivePatternFailures + 1;
@@ -144,7 +189,7 @@ export default function Login() {
     try {
       const res = await authApi.forgotPassword(forgotEmail.trim());
       showToast(res.message, 'info');
-      setForgotOpen(false);
+      closeForgotModal();
       setForgotEmail('');
     } catch (err) {
       showToast(err.message || 'Unable to process reset request.', 'error');
@@ -167,34 +212,40 @@ export default function Login() {
           <div>
             <span className="glass-pill mb-2 inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-medium tracking-[0.12em] text-[#B9A7E8] uppercase">
               <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>MFBAS Verification</span>
+              <span>{supportsKeystroke ? 'MFBAS Verification' : 'OTP ZEN Login'}</span>
             </span>
             <h1 className="font-heading text-2xl font-bold text-[#F5F3FA] sm:text-3xl">
               Authenticate Session
             </h1>
           </div>
 
-          {bandChipText && gateway === 'keystroke' && (
+          {bandChipText && effectiveGateway === 'keystroke' && (
             <span className="glass-pill px-3 py-1 text-[11px] font-medium text-[#DCD3FA]">
               {bandChipText} WPM
             </span>
           )}
         </div>
 
-        {/* Dual Gateway Segmented Switch */}
-        <div className="mb-5">
-          <GatewaySwitch gateway={gateway} onChange={setGateway} />
-        </div>
+        {/* Desktop & Laptop only: show dual gateway switch; Phones & Tablets get OTP ZEN only */}
+        {supportsKeystroke && (
+          <div className="mb-5">
+            <GatewaySwitch gateway={gateway} onChange={setGateway} />
+          </div>
+        )}
 
         {/* Smooth measured height wrapper + directional cross-slide between gateways */}
         <motion.div
-          animate={reduced || measuredHeight === 'auto' ? undefined : { height: measuredHeight }}
+          animate={
+            reduced || !supportsKeystroke || measuredHeight === 'auto'
+              ? undefined
+              : { height: measuredHeight }
+          }
           transition={{ duration: 0.36, ease: [0.16, 1, 0.3, 1] }}
           className="overflow-hidden"
         >
           <div ref={heightContentRef}>
             <AnimatePresence mode="wait" initial={false}>
-              {gateway === 'keystroke' ? (
+              {effectiveGateway === 'keystroke' ? (
                 <motion.form
                   key="gateway-keystroke"
                   initial={reduced ? { opacity: 0 } : { opacity: 0, x: -32 }}
@@ -291,7 +342,7 @@ export default function Login() {
                       <button
                         type="button"
                         data-cursor="Click"
-                        onClick={() => setForgotOpen(true)}
+                        onClick={openForgotModal}
                         className="font-medium text-[#B9A7E8] hover:text-[#F5F3FA]"
                       >
                         Forgot password?
@@ -320,8 +371,10 @@ export default function Login() {
                     password={password}
                     onIdentifierChange={handleIdentifierChange}
                     onPasswordChange={setPassword}
-                    onOpenForgot={() => setForgotOpen(true)}
+                    onOpenForgot={openForgotModal}
                     onSwitchToKeystroke={() => setGateway('keystroke')}
+                    canSwitchToKeystroke={supportsKeystroke}
+                    redirectTo={redirectTo}
                   />
                 </motion.div>
               )}
@@ -346,7 +399,7 @@ export default function Login() {
               <button
                 type="button"
                 aria-label="Close modal"
-                onClick={() => setForgotOpen(false)}
+                onClick={closeForgotModal}
                 className="rounded-full p-1 text-[#B9A7E8] hover:bg-white/10"
               >
                 <X className="h-4 w-4" />

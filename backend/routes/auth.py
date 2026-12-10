@@ -29,8 +29,10 @@ from extensions import limiter
 from middleware.auth_required import (
     auth_required,
     issue_session_tokens,
+    resolve_optional_session,
     revoke_session_token,
 )
+from services.analytics import save_keystroke_session_async
 from services.crypto import (
     create_signed_challenge,
     decode_pg_bytea,
@@ -224,6 +226,7 @@ class KeyEventSchema(BaseModel):
 class SampleSchema(BaseModel):
     phrase: str = Field(..., min_length=1, max_length=120)
     wpm: float | None = Field(None, ge=0, le=350)
+    totalKeyPresses: int | None = Field(None, ge=1, le=500)
     events: list[KeyEventSchema]
 
 
@@ -234,6 +237,7 @@ class RegisterSchema(BaseModel):
     password: str = Field(..., min_length=8, max_length=128)
     phrase: str | None = Field(None, min_length=1, max_length=120)
     wpm: float | None = Field(None, ge=0, le=350)
+    totalKeyPresses: int | None = Field(None, ge=1, le=500)
     events: list[KeyEventSchema] | None = None
     samples: list[SampleSchema] | None = None
     challengeNonce: str | None = Field(None, min_length=10, max_length=256)
@@ -245,6 +249,7 @@ class LoginSchema(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
     phrase: str = Field(..., min_length=1, max_length=120)
     wpm: float | None = Field(None, ge=0, le=350)
+    totalKeyPresses: int | None = Field(None, ge=1, le=500)
     events: list[KeyEventSchema]
     challengeNonce: str = Field(..., min_length=10, max_length=256)
 
@@ -262,6 +267,7 @@ def validate_and_enroll_samples(
     samples_payload: list[SampleSchema] | None,
     fallback_phrase: str | None,
     fallback_events: list[KeyEventSchema] | None,
+    fallback_presses: int | None = None,
 ):
     """
     Shared 3-round enrollment validator used by both /register and /dashboard/reset-keystroke:
@@ -272,11 +278,21 @@ def validate_and_enroll_samples(
     """
     if samples_payload:
         sample_list = [
-            {"phrase": s.phrase, "events": [e.model_dump() for e in s.events]}
+            {
+                "phrase": s.phrase,
+                "events": [e.model_dump() for e in s.events],
+                "total_key_presses": s.totalKeyPresses,
+            }
             for s in samples_payload
         ]
     elif fallback_phrase is not None and fallback_events is not None:
-        sample_list = [{"phrase": fallback_phrase, "events": [e.model_dump() for e in fallback_events]}]
+        sample_list = [
+            {
+                "phrase": fallback_phrase,
+                "events": [e.model_dump() for e in fallback_events],
+                "total_key_presses": fallback_presses,
+            }
+        ]
     else:
         return False, _error(422, "VALIDATION_ERROR", "Missing keystroke enrollment samples.")
 
@@ -290,6 +306,7 @@ def validate_and_enroll_samples(
     sample_events: list[list[dict]] = []
     round_wpms: list[float] = []
     sample_hashes: list[str] = []
+    sample_items: list[dict] = []
 
     for idx, sample in enumerate(sample_list, start=1):
         if sample["phrase"] != Config.ENROLLMENT_PHRASE:
@@ -312,6 +329,13 @@ def validate_and_enroll_samples(
         sample_hashes.append(compute_sample_hash(sample["events"]))
         sample_events.append(sample["events"])
         round_wpms.append(wpm)
+        sample_items.append(
+            {
+                "events": sample["events"],
+                "wpm": wpm,
+                "total_key_presses": sample.get("total_key_presses"),
+            }
+        )
 
     if len(set(sample_hashes)) != len(sample_hashes):
         return False, _error(
@@ -342,6 +366,7 @@ def validate_and_enroll_samples(
         "band_end": None if math.isinf(band_end) else int(band_end),
         "template": template,
         "round_wpms": [round(w, 1) for w in round_wpms],
+        "sample_items": sample_items,
     }
 
 
@@ -404,7 +429,7 @@ def register():
         if not data.challengeNonce or not consume_challenge_nonce(data.challengeNonce):
             return _error(400, "INVALID_CHALLENGE", "Typing challenge expired or already used. Please retry.")
 
-        ok, enroll_res = validate_and_enroll_samples(data.samples, data.phrase, data.events)
+        ok, enroll_res = validate_and_enroll_samples(data.samples, data.phrase, data.events, data.totalKeyPresses)
         if not ok:
             return enroll_res
 
@@ -493,6 +518,18 @@ def register():
         return _error(status, code, msg)
 
     current_app.logger.info("user_registered")
+    # Background non-blocking storage of encrypted enrollment curves (never delays response)
+    if template is not None:
+        for sample_item in enroll_res.get("sample_items", []):
+            save_keystroke_session_async(
+                admin,
+                user_id=user_id,
+                kind="enroll",
+                passed=True,
+                events=sample_item["events"],
+                total_key_presses=sample_item.get("total_key_presses"),
+                wpm=sample_item["wpm"],
+            )
     # Non-blocking background welcome email after profile & template are committed
     send_register_email(
         {
@@ -535,6 +572,13 @@ def login():
     device_class = classify_device(request)
     # Enforce desktop/laptop-only policy immediately before parsing keystrokes or challenges
     if not is_keystroke_capable(request):
+        _record_attempt(
+            get_admin_client(),
+            None,
+            _client_ip(),
+            False,
+            format_attempt_reason("KEYSTROKE_DESKTOP_ONLY", device_class),
+        )
         return _error(
             403,
             "KEYSTROKE_DESKTOP_ONLY",
@@ -556,7 +600,7 @@ def login():
 
     try:
         query = admin.table("profiles").select(
-            "id,username,email,role,tier,tier_locked,enrollment_status,session_version,last_login_at,created_at"
+            "id,username,email,role,tier,tier_locked,enrollment_status,avatar_path,session_version,last_login_at,created_at"
         )
         if "@" in identifier:
             res = query.eq("email", identifier.lower()).limit(1).execute()
@@ -615,6 +659,7 @@ def login():
             422,
             "PHRASE_MISMATCH",
             "Phrase not exact. Fix any typos and try again.",
+            device_class=device_class,
         )
 
     # 4. Validate raw events
@@ -623,12 +668,16 @@ def login():
         raw_events, Config.ENROLLMENT_PHRASE, Config.MIN_PHRASE_TOTAL_MS
     )
     if not ok_events:
-        return _record_and_fail(admin, user_id, ip, 422, "INVALID_KEYSTROKES", reason)
+        return _record_and_fail(admin, user_id, ip, 422, "INVALID_KEYSTROKES", reason, device_class=device_class)
 
     server_wpm = recompute_wpm_from_events(raw_events, len(Config.ENROLLMENT_PHRASE))
 
     # 5. Speed < 65 -> 403 TOO_SLOW
     if server_wpm < Config.MIN_ELIGIBLE_WPM:
+        save_keystroke_session_async(
+            admin, user_id=user_id, kind="login", passed=False, events=raw_events,
+            total_key_presses=data.totalKeyPresses, wpm=server_wpm,
+        )
         return _record_and_fail(
             admin,
             user_id,
@@ -636,10 +685,15 @@ def login():
             403,
             "TOO_SLOW",
             "Try a bit faster, you can do it.",
+            device_class=device_class,
         )
 
     # 6. Speed 65 to 74 -> 403 BELOW_MFBAS
     if server_wpm < Config.MIN_MFBAS_WPM:
+        save_keystroke_session_async(
+            admin, user_id=user_id, kind="login", passed=False, events=raw_events,
+            total_key_presses=data.totalKeyPresses, wpm=server_wpm,
+        )
         return _record_and_fail(
             admin,
             user_id,
@@ -647,17 +701,22 @@ def login():
             403,
             "BELOW_MFBAS",
             "A little faster and you are in.",
+            device_class=device_class,
         )
 
     # 7. Speed outside locked band (Formula 4: max(75, band_start - 2) <= login_wpm <= band_end + 2)
     band_start, band_end = get_band_bounds_by_name(profile["tier"])
     if Config.ENFORCE_BAND_MATCH and not is_wpm_in_tier(server_wpm, profile["tier"]):
+        save_keystroke_session_async(
+            admin, user_id=user_id, kind="login", passed=False, events=raw_events,
+            total_key_presses=data.totalKeyPresses, wpm=server_wpm,
+        )
         if math.isinf(band_end):
             low, _ = get_allowed_login_range(profile["tier"])
             msg = f"Minimum speed is {int(low)}+ WPM for Phantom. Type at your natural pace."
         else:
             msg = f"Your range is {int(band_start)} to {int(band_end)}. Type at your natural pace."
-        return _record_and_fail(admin, user_id, ip, 403, "TIER_SPEED_MISMATCH", msg)
+        return _record_and_fail(admin, user_id, ip, 403, "TIER_SPEED_MISMATCH", msg, device_class=device_class)
 
     # 8. Decrypt template, reject replayed hash, and run light scale-invariant rhythm check (score >= 50)
     try:
@@ -706,6 +765,7 @@ def login():
             422,
             "INVALID_KEYSTROKES",
             "Replayed keystroke sample rejected. Type the phrase fresh.",
+            device_class=device_class,
         )
 
     score = match_template(
@@ -716,6 +776,10 @@ def login():
     )
     if score < Config.KEYSTROKE_MATCH_THRESHOLD:
         current_app.logger.info("login_failed: PATTERN_MISMATCH")
+        save_keystroke_session_async(
+            admin, user_id=user_id, kind="login", passed=False, events=raw_events,
+            total_key_presses=data.totalKeyPresses, wpm=server_wpm,
+        )
         return _record_and_fail(
             admin,
             user_id,
@@ -723,10 +787,15 @@ def login():
             403,
             "PATTERN_MISMATCH",
             "Almost there. Type naturally and try again.",
+            device_class=device_class,
         )
 
     # 9. Pass -> adapt template (0.85 * old + 0.15 * cur), re-encrypt with fresh nonce, never alter band/enrolled_wpm
     _record_attempt(admin, user_id, ip, True, format_attempt_reason("VERIFIED", device_class))
+    save_keystroke_session_async(
+        admin, user_id=user_id, kind="login", passed=True, events=raw_events,
+        total_key_presses=data.totalKeyPresses, wpm=server_wpm,
+    )
     now_iso = datetime.now(timezone.utc).isoformat()
 
     adapted_tpl = update_template_ema(
@@ -762,11 +831,15 @@ def login():
                 "user": {
                     "id": profile["id"],
                     "username": profile["username"],
+                    "displayName": profile.get("display_name") or "",
+                    "bio": profile.get("bio") or "",
                     "email": profile["email"],
                     "role": profile["role"],
                     "tier": profile["tier"],
                     "tier_locked": profile["tier_locked"],
                     "enrollmentStatus": profile.get("enrollment_status") or "full",
+                    "avatarPath": profile.get("avatar_path"),
+                    "avatarUpdatedAt": profile.get("avatar_updated_at"),
                     "enrolledWpm": round(enrolled_wpm_val, 1),
                     "bandStart": int(band_start),
                     "bandEnd": None if math.isinf(band_end) else int(band_end),
@@ -813,15 +886,65 @@ def me():
                 "user": {
                     "id": user["id"],
                     "username": user["username"],
+                    "displayName": user.get("display_name") or "",
+                    "bio": user.get("bio") or "",
                     "email": user["email"],
                     "role": user["role"],
                     "tier": user["tier"],
                     "tier_locked": user["tier_locked"],
                     "enrollmentStatus": enrollment_status,
+                    "avatarPath": user.get("avatar_path"),
+                    "avatarUpdatedAt": user.get("avatar_updated_at"),
                     "bandStart": band_start_val,
                     "bandEnd": band_end_val,
                     "last_login_at": user["last_login_at"],
                     "authMethod": getattr(g, "auth_method", "keystroke"),
+                },
+            }
+        ),
+        200,
+    )
+
+
+@auth_bp.get("/session")
+def session_state():
+    """
+    Quiet boot-time session probe returning HTTP 200 even when anonymous,
+    preventing DevTools red 401 console errors on public routes while /me stays strict 401.
+    """
+    user, csrf_token, auth_method = resolve_optional_session()
+    if not user:
+        return jsonify({"authenticated": False, "csrfToken": "", "user": None}), 200
+
+    enrollment_status = user.get("enrollment_status") or "full"
+    if enrollment_status == "otp_only" or user.get("tier") == "OTP Only":
+        band_start_val, band_end_val = None, None
+    else:
+        band_start, band_end = get_band_bounds_by_name(user["tier"])
+        band_start_val = int(band_start)
+        band_end_val = None if math.isinf(band_end) else int(band_end)
+
+    return (
+        jsonify(
+            {
+                "authenticated": True,
+                "csrfToken": csrf_token,
+                "user": {
+                    "id": user["id"],
+                    "username": user["username"],
+                    "displayName": user.get("display_name") or "",
+                    "bio": user.get("bio") or "",
+                    "email": user["email"],
+                    "role": user["role"],
+                    "tier": user["tier"],
+                    "tier_locked": user["tier_locked"],
+                    "enrollmentStatus": enrollment_status,
+                    "avatarPath": user.get("avatar_path"),
+                    "avatarUpdatedAt": user.get("avatar_updated_at"),
+                    "bandStart": band_start_val,
+                    "bandEnd": band_end_val,
+                    "last_login_at": user["last_login_at"],
+                    "authMethod": auth_method,
                 },
             }
         ),
