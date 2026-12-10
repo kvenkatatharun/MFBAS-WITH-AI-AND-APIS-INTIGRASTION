@@ -22,6 +22,7 @@ export function readCsrfCookie() {
 
 export async function apiRequest(path, { method = 'GET', body, csrf = false, signal, keepalive = false } = {}) {
   const headers = {
+    Accept: 'application/json',
     'Content-Type': 'application/json',
     'X-Device-Class': getDeviceInfo().deviceClass,
   };
@@ -68,6 +69,9 @@ export async function apiRequest(path, { method = 'GET', body, csrf = false, sig
   }
 
   if (!response.ok) {
+    if (response.status === 423 && data?.locked_until && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mfbas:lockdown-423', { detail: data }));
+    }
     throw {
       status: response.status,
       code: data.code || 'REQUEST_FAILED',
@@ -77,6 +81,11 @@ export async function apiRequest(path, { method = 'GET', body, csrf = false, sig
       retryAfterSeconds: data.retryAfterSeconds,
       codeInvalidated: data.codeInvalidated,
       debugDetail: data.debugDetail,
+      locked_until: data.locked_until,
+      server_now: data.server_now,
+      lockdown_id: data.lockdown_id,
+      gateway: data.gateway,
+      extended: data.extended,
     };
   }
 
@@ -171,4 +180,15 @@ export const authApi = {
   getAnalyticsPerformance: (opts) => apiRequest('/api/analytics/performance', opts),
   getAnalyticsKeystrokeId: (opts) => apiRequest('/api/analytics/keystroke-id', opts),
   getAnalyticsTrend: (opts) => apiRequest('/api/analytics/trend', opts),
+
+  // Server-Authoritative Security Lockdown APIs (/api/lockdown/*)
+  getLockdownStatus: (idHint = '', opts = {}) =>
+    apiRequest(
+      idHint ? `/api/lockdown/status?id=${encodeURIComponent(idHint)}` : '/api/lockdown/status',
+      opts
+    ),
+  previewLockdownDecision: (token, opts = {}) =>
+    apiRequest(`/api/lockdown/decide?t=${encodeURIComponent(token || '')}&format=json`, opts),
+  submitLockdownDecision: (token) =>
+    apiRequest('/api/lockdown/decide', { method: 'POST', body: { token } }),
 };

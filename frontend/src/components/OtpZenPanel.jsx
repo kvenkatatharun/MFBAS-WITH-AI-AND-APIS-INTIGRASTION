@@ -22,22 +22,24 @@ import {
 } from '../config/rules';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { primeSirenAudioContext } from '../hooks/useSiren';
 import { authApi } from '../services/authApi';
+import { activateLockdownFromResponse } from '../utils/lockdownStore';
 
 const STEP_EASE = [0.16, 1, 0.3, 1];
 const EMPTY_DIGITS = () => Array(OTP_LENGTH).fill('');
 
 const stepVariants = {
   enter: ({ dir, reduced }) =>
-    reduced ? { opacity: 0 } : { opacity: 0, x: dir >= 0 ? 40 : -40 },
+    reduced ? { opacity: 0 } : { opacity: 0, x: dir >= 0 ? 32 : -32 },
   center: ({ reduced }) =>
     reduced
-      ? { opacity: 1, transition: { duration: 0.2 } }
-      : { opacity: 1, x: 0, transition: { duration: 0.36, ease: STEP_EASE } },
+      ? { opacity: 1, transition: { duration: 0.14 } }
+      : { opacity: 1, x: 0, transition: { duration: 0.2, ease: STEP_EASE } },
   exit: ({ dir, reduced }) =>
     reduced
-      ? { opacity: 0, transition: { duration: 0.16 } }
-      : { opacity: 0, x: dir >= 0 ? -40 : 40, transition: { duration: 0.24, ease: STEP_EASE } },
+      ? { opacity: 0, transition: { duration: 0.1 } }
+      : { opacity: 0, x: dir >= 0 ? -24 : 24, transition: { duration: 0.14, ease: STEP_EASE } },
 };
 
 /**
@@ -138,6 +140,18 @@ export default function OtpZenPanel({
     };
   }, [deliveryState, identifier, showToast, step]);
 
+  useEffect(() => {
+    const onReset = () => {
+      setStep(1);
+      setDigits(EMPTY_DIGITS());
+      setOtpLocked(false);
+      setVerifySuccess(false);
+      setStatusMessage('');
+    };
+    window.addEventListener('mfbas:lockdown-reset-forms', onReset);
+    return () => window.removeEventListener('mfbas:lockdown-reset-forms', onReset);
+  }, []);
+
   const goToStep = (nextStep, dir) => {
     setStepDir(dir);
     setStep(nextStep);
@@ -147,6 +161,7 @@ export default function OtpZenPanel({
     event.preventDefault();
     if (requesting) return;
 
+    primeSirenAudioContext();
     setRequesting(true);
     setStatusMessage('');
     try {
@@ -168,6 +183,10 @@ export default function OtpZenPanel({
       setStatusMessage('Sending your code to Gmail.');
       goToStep(2, 1);
     } catch (err) {
+      if (err.status === 423 || err.code === 'ACCOUNT_LOCKDOWN') {
+        activateLockdownFromResponse(err);
+        return;
+      }
       setShakeCount((c) => c + 1);
       const msg = err.message || 'Unable to generate verification code.';
       setStatusMessage(msg);
@@ -192,6 +211,7 @@ export default function OtpZenPanel({
       return;
     }
 
+    primeSirenAudioContext();
     verifyBusyRef.current = true;
     setVerifying(true);
     setStatusMessage('');
@@ -214,6 +234,11 @@ export default function OtpZenPanel({
         navigate(redirectTo, { replace: true });
       }, reduced ? 40 : 240);
     } catch (err) {
+      if (err.status === 423 || err.code === 'ACCOUNT_LOCKDOWN') {
+        setDigits(EMPTY_DIGITS());
+        activateLockdownFromResponse(err);
+        return;
+      }
       setShakeCount((c) => c + 1);
       const msg = err.message || 'Verification failed.';
       setStatusMessage(msg);
@@ -238,6 +263,7 @@ export default function OtpZenPanel({
 
   const handleResend = async () => {
     if (resending || resendCooldown > 0 || resendsUsed >= OTP_MAX_RESENDS_PER_15M) return;
+    primeSirenAudioContext();
     setResending(true);
     setStatusMessage('');
     try {
@@ -257,6 +283,10 @@ export default function OtpZenPanel({
       showToast('Sending a fresh OTP ZEN code. Previous codes are now invalid.', 'info');
       firstBoxRef.current?.focus();
     } catch (err) {
+      if (err.status === 423 || err.code === 'ACCOUNT_LOCKDOWN') {
+        activateLockdownFromResponse(err);
+        return;
+      }
       setShakeCount((c) => c + 1);
       const msg = err.message || 'Unable to resend code right now.';
       setStatusMessage(msg);

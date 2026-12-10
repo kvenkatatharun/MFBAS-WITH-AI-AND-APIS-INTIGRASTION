@@ -585,7 +585,7 @@ def confirm_email_change():
         return _error(410, "OTP_EXPIRED", "Verification code expired. Request a new code.")
 
     attempts = int(row.get("attempts") or 0)
-    if attempts >= Config.OTP_MAX_ATTEMPTS:
+    if attempts >= Config.EMAIL_CHANGE_OTP_MAX_ATTEMPTS:
         admin.table("otp_codes").update({"used_at": now_iso}).eq("id", row["id"]).execute()
         return _error(422, "OTP_INVALID", "Too many attempts. Request a new email change code.")
 
@@ -598,10 +598,10 @@ def confirm_email_change():
     ):
         new_attempts = attempts + 1
         patch_otp: dict[str, object] = {"attempts": new_attempts}
-        if new_attempts >= Config.OTP_MAX_ATTEMPTS:
+        if new_attempts >= Config.EMAIL_CHANGE_OTP_MAX_ATTEMPTS:
             patch_otp["used_at"] = now_iso
         admin.table("otp_codes").update(patch_otp).eq("id", row["id"]).execute()
-        remaining = max(0, Config.OTP_MAX_ATTEMPTS - new_attempts)
+        remaining = max(0, Config.EMAIL_CHANGE_OTP_MAX_ATTEMPTS - new_attempts)
         return _error(
             422,
             "OTP_INVALID",

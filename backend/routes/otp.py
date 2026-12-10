@@ -20,11 +20,17 @@ from middleware.auth_required import issue_session_tokens
 from routes.auth import (
     _client_ip,
     _error,
+    _lockdown_error_response,
     _record_attempt,
     _set_session_cookies,
 )
 from services.analytics import invalidate_analytics_cache
 from services.device import classify_device, format_attempt_reason
+from services.lockdown import (
+    get_active_lockdown_for_user,
+    serialize_lockdown_payload,
+    start_lockdown,
+)
 from services.notify import (
     get_otp_delivery_status,
     send_login_email,
@@ -143,8 +149,8 @@ def _fetch_lockout_counts(admin, user_id: str | None, ip: str) -> dict[str, int]
         except Exception:
             uid_rows = []
 
-    ip_total = len(ip_rows)
-    uid_total = len(uid_rows)
+    ip_total = sum(1 for r in ip_rows if str(r.get("reason") or "").startswith("INVALID_CREDENTIALS"))
+    uid_total = sum(1 for r in uid_rows if str(r.get("reason") or "").startswith("INVALID_CREDENTIALS"))
     ip_otp = sum(1 for r in ip_rows if str(r.get("reason") or "").startswith("OTP_INVALID"))
     uid_otp = sum(1 for r in uid_rows if str(r.get("reason") or "").startswith("OTP_INVALID"))
 
@@ -339,12 +345,6 @@ def otp_request():
     user_id = profile["id"] if profile else None
     if not profile:
         counts = _fetch_lockout_counts(admin, None, ip)
-        if counts["otp_fails"] >= Config.OTP_MAX_ATTEMPTS * 2:
-            return _error(
-                423,
-                "OTP_LOCKED",
-                f"OTP gateway locked after repeated failures. Try again in {Config.OTP_LOCKOUT_MINUTES} minutes.",
-            )
         if counts["total_fails"] >= Config.MAX_FAILED_ATTEMPTS:
             return _error(
                 429,
@@ -353,6 +353,14 @@ def otp_request():
             )
         _record_attempt(admin, None, ip, False, format_attempt_reason("INVALID_CREDENTIALS", device_class))
         return _error(401, "INVALID_CREDENTIALS", "Invalid credentials.")
+
+    # Reject immediately before sending any OTP or checking password if user is under active lockdown
+    active_lock = get_active_lockdown_for_user(admin, user_id)
+    if active_lock:
+        return _lockdown_error_response(
+            serialize_lockdown_payload(active_lock),
+            "Account is currently under Security Lockdown.",
+        )
 
     # Wave 2: concurrent lockout + recent OTP reads (plus password check if username login)
     hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
@@ -375,13 +383,6 @@ def otp_request():
     pw_ok, t_pw_ms = f_pw.result()
     counts, recent_hour, t_db_ms = f_db.result()
     t_par_ms = round((time.perf_counter() - t_par0) * 1000.0, 1)
-
-    if counts["otp_fails"] >= Config.OTP_MAX_ATTEMPTS * 2:
-        return _error(
-            423,
-            "OTP_LOCKED",
-            f"OTP gateway locked after repeated failures. Try again in {Config.OTP_LOCKOUT_MINUTES} minutes or use Keystroke Analysis.",
-        )
 
     if counts["total_fails"] >= Config.MAX_FAILED_ATTEMPTS:
         return _error(
@@ -509,12 +510,11 @@ def otp_resend():
         return _error(401, "INVALID_CREDENTIALS", "Please sign in with your password first.")
 
     user_id = profile["id"]
-    counts = _fetch_lockout_counts(admin, user_id, ip)
-    if counts["otp_fails"] >= Config.OTP_MAX_ATTEMPTS * 2:
-        return _error(
-            423,
-            "OTP_LOCKED",
-            f"OTP gateway locked for {Config.OTP_LOCKOUT_MINUTES} minutes. Try again later or use Keystroke Analysis.",
+    active_lock = get_active_lockdown_for_user(admin, user_id)
+    if active_lock:
+        return _lockdown_error_response(
+            serialize_lockdown_payload(active_lock),
+            "Account is currently under Security Lockdown.",
         )
 
     now = datetime.now(timezone.utc)
@@ -596,15 +596,6 @@ def otp_verify():
 
     user_id = profile["id"] if profile else None
 
-    counts = _fetch_lockout_counts(admin, user_id, ip)
-    if counts["otp_fails"] >= Config.OTP_MAX_ATTEMPTS * 2:
-        return _error(
-            423,
-            "OTP_LOCKED",
-            f"Too many wrong codes. OTP gateway locked for {Config.OTP_LOCKOUT_MINUTES} minutes.",
-            {"remainingAttempts": 0},
-        )
-
     if not profile:
         _record_attempt(admin, None, ip, False, format_attempt_reason("OTP_INVALID", device_class))
         return _error(422, "OTP_INVALID", "That code is not valid. Please request a new one.")
@@ -616,15 +607,33 @@ def otp_verify():
             f"Enter the {Config.OTP_LENGTH}-digit code from your email.",
         )
 
-    try:
-        otp_res = (
-            admin.table("otp_codes")
+    # Fetch active lockdown and latest OTP rows concurrently with per-thread clients
+    def _worker_admin():
+        return get_admin_client() if type(admin).__module__.startswith("supabase") else admin
+
+    def _q_lock():
+        return get_active_lockdown_for_user(_worker_admin(), user_id)
+
+    def _q_otps():
+        return (
+            _worker_admin().table("otp_codes")
             .select("id,user_id,purpose,code_hash,expires_at,attempts,used_at,created_at")
             .eq("user_id", user_id)
             .order("created_at", desc=True)
             .limit(10)
             .execute()
         )
+
+    f_lock = _CHECK_POOL.submit(_q_lock)
+    f_otp = _CHECK_POOL.submit(_q_otps)
+    active_lock = f_lock.result()
+    if active_lock:
+        return _lockdown_error_response(
+            serialize_lockdown_payload(active_lock),
+            "Account is currently under Security Lockdown.",
+        )
+    try:
+        otp_res = f_otp.result()
     except Exception as exc:
         status, err_code, msg = classify_supabase_error(
             exc, default_code="DATABASE_ERROR", default_message="Unable to read OTP status."
@@ -669,20 +678,37 @@ def otp_verify():
         patch = {"attempts": new_attempts}
         if new_attempts >= Config.OTP_MAX_ATTEMPTS:
             patch["used_at"] = now_iso
+        if remaining == 0:
+            # Consume dead OTP, log OTP_INVALID, and start lockdown concurrently using per-thread clients
+            def _worker_admin():
+                return get_admin_client() if type(admin).__module__.startswith("supabase") else admin
+
+            f_upd = _CHECK_POOL.submit(lambda: _worker_admin().table("otp_codes").update(patch).eq("id", row["id"]).execute())
+            f_att = _CHECK_POOL.submit(lambda: _record_attempt(_worker_admin(), user_id, ip, False, format_attempt_reason("OTP_INVALID", device_class)))
+            lock_info = start_lockdown(
+                admin,
+                profile,
+                gateway="otp_zen",
+                ip=ip,
+                device_class=device_class,
+                user_agent=request.headers.get("User-Agent", ""),
+                skip_existing_check=True,
+            )
+            try:
+                f_upd.result()
+            except Exception as exc:
+                current_app.logger.warning(f"otp_attempt_update_failed: {type(exc).__name__}")
+            f_att.result()
+            return _lockdown_error_response(
+                lock_info,
+                "Incorrect OTP code. Security lockdown activated.",
+            )
+
         try:
             admin.table("otp_codes").update(patch).eq("id", row["id"]).execute()
         except Exception as exc:
             current_app.logger.warning(f"otp_attempt_update_failed: {type(exc).__name__}")
-
         _record_attempt(admin, user_id, ip, False, format_attempt_reason("OTP_INVALID", device_class))
-
-        if remaining == 0:
-            return _error(
-                422,
-                "OTP_INVALID",
-                "That code is dead after 5 wrong tries. Generate a new one.",
-                {"remainingAttempts": 0, "codeInvalidated": True},
-            )
         return _error(
             422,
             "OTP_INVALID",

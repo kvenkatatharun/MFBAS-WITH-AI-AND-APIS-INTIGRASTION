@@ -23,28 +23,28 @@ const pageVariants = {
       ? { opacity: 0 }
       : {
           opacity: 0,
-          x: dir >= 0 ? 56 : -56,
-          rotateY: dir >= 0 ? 6 : -6,
-          scale: 0.98,
+          x: dir >= 0 ? 38 : -38,
+          rotateY: dir >= 0 ? 4 : -4,
+          scale: 0.99,
         },
   center: ({ reduced }) =>
     reduced
-      ? { opacity: 1, transition: { duration: 0.22 } }
+      ? { opacity: 1, transition: { duration: 0.14 } }
       : {
           opacity: 1,
           x: 0,
           rotateY: 0,
           scale: 1,
-          transition: { duration: 0.5, ease: EXPO_OUT },
+          transition: { duration: 0.26, ease: EXPO_OUT },
         },
   exit: ({ dir, reduced }) =>
     reduced
-      ? { opacity: 0, transition: { duration: 0.16 } }
+      ? { opacity: 0, transition: { duration: 0.1 } }
       : {
           opacity: 0,
-          x: dir >= 0 ? -40 : 40,
+          x: dir >= 0 ? -24 : 24,
           scale: 0.99,
-          transition: { duration: 0.32, ease: EXPO_OUT },
+          transition: { duration: 0.18, ease: EXPO_OUT },
         },
 };
 
@@ -67,12 +67,12 @@ function RouteSlideSlot({ element, reduced }) {
       gsap.set(targets, { willChange: 'transform, opacity' });
       gsap.fromTo(
         targets,
-        { y: 12, opacity: 0 },
+        { y: 10, opacity: 0 },
         {
           y: 0,
           opacity: 1,
-          duration: 0.42,
-          stagger: 0.04,
+          duration: 0.24,
+          stagger: 0.022,
           ease: 'expo.out',
           clearProps: 'transform,opacity,willChange',
         }

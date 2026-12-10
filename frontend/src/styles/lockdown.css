@@ -1,0 +1,279 @@
+/* ==========================================================================
+   MFBAS Dark Red Horror Lockdown Styles
+   Photosensitivity-Safe Design Note:
+   - All flicker pulses remain strictly BELOW 3 flashes/sec (~2.2 Hz peak irregular modulation),
+     and NEVER flash full white (#FFFFFF); minimum opacity dips softly to 0.78 on red overlays only.
+   - Animates ONLY GPU transform and opacity. At most 2 backdrop-filter glass surfaces active.
+   - prefers-reduced-motion disables flicker, beams, glitch split, drips, and shake completely,
+     leaving a calm pulsing deep-red frame and clear static countdown.
+   ========================================================================== */
+
+@keyframes lockdownHeartbeat {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(1);
+  }
+  25% {
+    opacity: 0.88;
+    transform: scale(1.03);
+  }
+  45% {
+    opacity: 0.56;
+    transform: scale(1.01);
+  }
+  65% {
+    opacity: 0.82;
+    transform: scale(1.025);
+  }
+}
+
+@keyframes lockdownSweepA {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes lockdownSweepB {
+  from {
+    transform: rotate(180deg);
+  }
+  to {
+    transform: rotate(-180deg);
+  }
+}
+
+/* Irregular horror light flicker strictly capped under 3 transitions/sec (3s loop) */
+@keyframes lockdownSafeFlicker {
+  0%,
+  18%,
+  36%,
+  64%,
+  100% {
+    opacity: 0.96;
+  }
+  24%,
+  52% {
+    opacity: 0.82;
+  }
+  78% {
+    opacity: 0.87;
+  }
+}
+
+@keyframes lockdownGrainShift {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  33% {
+    transform: translate3d(-12px, 8px, 0);
+  }
+  66% {
+    transform: translate3d(10px, -10px, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes lockdownDrip {
+  0% {
+    transform: translate3d(0, -18px, 0) scaleY(0.4);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.85;
+  }
+  85% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translate3d(0, 125px, 0) scaleY(1.25);
+    opacity: 0;
+  }
+}
+
+@keyframes lockdownEntryShock {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) scale(1.02);
+  }
+  25% {
+    opacity: 1;
+    transform: translate3d(-6px, 2px, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(5px, -2px, 0);
+  }
+  75% {
+    transform: translate3d(-3px, 1px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes lockdownInitialCrimsonFlash {
+  0% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes lockdownGlitchLeft {
+  0%,
+  86%,
+  100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0;
+  }
+  88%,
+  92% {
+    transform: translate3d(-3px, 0, 0);
+    opacity: 0.78;
+  }
+  94% {
+    transform: translate3d(2px, -1px, 0);
+    opacity: 0.55;
+  }
+}
+
+@keyframes lockdownGlitchRight {
+  0%,
+  86%,
+  100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0;
+  }
+  89%,
+  93% {
+    transform: translate3d(3px, 1px, 0);
+    opacity: 0.72;
+  }
+}
+
+@keyframes lockdownUrgentShake {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  25% {
+    transform: translate3d(-2px, 1px, 0);
+  }
+  75% {
+    transform: translate3d(2px, -1px, 0);
+  }
+}
+
+.lockdown-vignette {
+  background: radial-gradient(
+    circle at 50% 48%,
+    rgba(90, 10, 18, 0.16) 0%,
+    rgba(135, 12, 24, 0.45) 62%,
+    rgba(8, 1, 2, 0.96) 100%
+  );
+  animation: lockdownHeartbeat 1.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.lockdown-beam-left {
+  background: conic-gradient(
+    from 0deg,
+    rgba(220, 38, 56, 0.36) 0deg,
+    rgba(220, 38, 56, 0) 48deg,
+    rgba(220, 38, 56, 0) 360deg
+  );
+  animation: lockdownSweepA 4.2s linear infinite;
+  will-change: transform;
+}
+
+.lockdown-beam-right {
+  background: conic-gradient(
+    from 180deg,
+    rgba(175, 22, 38, 0.32) 0deg,
+    rgba(175, 22, 38, 0) 52deg,
+    rgba(175, 22, 38, 0) 360deg
+  );
+  animation: lockdownSweepB 5.1s linear infinite;
+  will-change: transform;
+}
+
+.lockdown-flicker {
+  animation: lockdownSafeFlicker 3s ease-in-out infinite;
+}
+
+.lockdown-scanlines {
+  background-image: repeating-linear-gradient(
+    0deg,
+    rgba(255, 190, 195, 0.03) 0px,
+    rgba(255, 190, 195, 0.03) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+  animation: lockdownGrainShift 0.8s steps(3) infinite;
+}
+
+.lockdown-drip {
+  animation: lockdownDrip 5.5s ease-in infinite;
+  will-change: transform, opacity;
+}
+
+.lockdown-entry-shell {
+  animation: lockdownEntryShock 400ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.lockdown-flash-once {
+  background: rgba(155, 16, 28, 0.65);
+  animation: lockdownInitialCrimsonFlash 420ms ease-out forwards;
+}
+
+.lockdown-glitch-layer-a {
+  clip-path: inset(12% 0 58% 0);
+  animation: lockdownGlitchLeft 3.8s infinite;
+}
+
+.lockdown-glitch-layer-b {
+  clip-path: inset(56% 0 18% 0);
+  animation: lockdownGlitchRight 3.8s infinite;
+}
+
+.lockdown-urgent-digits {
+  animation: lockdownUrgentShake 240ms ease-in-out infinite;
+}
+
+.lockdown-glass-red {
+  contain: layout paint style;
+  background: linear-gradient(145deg, rgba(64, 10, 18, 0.72), rgba(20, 3, 6, 0.88));
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(232, 104, 122, 0.44);
+  border-radius: 22px;
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 210, 216, 0.16),
+    0 20px 56px rgba(10, 1, 3, 0.88);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lockdown-beam-left,
+  .lockdown-beam-right,
+  .lockdown-flicker,
+  .lockdown-scanlines,
+  .lockdown-drip,
+  .lockdown-entry-shell,
+  .lockdown-flash-once,
+  .lockdown-glitch-layer-a,
+  .lockdown-glitch-layer-b,
+  .lockdown-urgent-digits {
+    animation: none !important;
+  }
+
+  .lockdown-vignette {
+    animation: lockdownHeartbeat 2.4s ease-in-out infinite;
+  }
+}

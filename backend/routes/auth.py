@@ -29,7 +29,7 @@ from extensions import limiter
 from middleware.auth_required import (
     auth_required,
     issue_session_tokens,
-    resolve_optional_session,
+    resolve_optional_session_with_lockdown,
     revoke_session_token,
 )
 from services.analytics import save_keystroke_session_async
@@ -51,6 +51,13 @@ from services.keystroke import (
     recompute_wpm_from_events,
     update_template_ema,
     validate_raw_events,
+)
+from services.lockdown import (
+    count_post_password_keystroke_fails,
+    get_active_lockdown_for_user,
+    serialize_lockdown_payload,
+    set_lockdown_cookie,
+    start_lockdown,
 )
 from services.mailer import send_password_reset_email
 from services.notify import (
@@ -138,14 +145,36 @@ def _record_attempt(admin, user_id: str | None, ip: str, success: bool, reason_c
                 "ip": ip,
                 "success": success,
                 "reason": reason_code,
+                "created_at": datetime.now(timezone.utc).isoformat(),
             }
         ).execute()
     except Exception:
         current_app.logger.warning("login_attempt_insert_failed")
 
 
-def _count_recent_failures(admin, user_id: str | None, ip: str) -> int:
-    """Counts recent failures within LOCKOUT_WINDOW_MINUTES across IP and user account."""
+def _lockdown_error_response(lock_info: dict, message: str):
+    """Builds standard 423 ACCOUNT_LOCKDOWN JSON response and attaches signed mfbas_lockdown cookie."""
+    resp = make_response(
+        jsonify(
+            {
+                "code": "ACCOUNT_LOCKDOWN",
+                "message": message,
+                "locked_until": lock_info.get("locked_until"),
+                "server_now": lock_info.get("server_now"),
+                "lockdown_id": lock_info.get("lockdown_id"),
+                "gateway": lock_info.get("gateway"),
+                "extended": bool(lock_info.get("extended", False)),
+            }
+        ),
+        423,
+    )
+    if lock_info.get("lockdown_id") and lock_info.get("locked_until"):
+        set_lockdown_cookie(resp, lock_info["lockdown_id"], lock_info["locked_until"])
+    return resp
+
+
+def _count_wrong_password_failures(admin, user_id: str | None, ip: str) -> int:
+    """Counts wrong-password (INVALID_CREDENTIALS) failures within LOCKOUT_WINDOW_MINUTES for rate limit."""
     cutoff = (
         datetime.now(timezone.utc) - timedelta(minutes=Config.LOCKOUT_WINDOW_MINUTES)
     ).isoformat()
@@ -153,26 +182,32 @@ def _count_recent_failures(admin, user_id: str | None, ip: str) -> int:
     try:
         ip_res = (
             admin.table("login_attempts")
-            .select("id")
+            .select("id,reason")
             .eq("ip", ip)
             .eq("success", False)
             .gte("created_at", cutoff)
-            .limit(Config.MAX_FAILED_ATTEMPTS)
+            .limit(Config.MAX_FAILED_ATTEMPTS * 3)
             .execute()
         )
-        max_fails = max(max_fails, len(ip_res.data or []))
+        ip_pw_fails = [
+            r for r in (ip_res.data or []) if str(r.get("reason") or "").startswith("INVALID_CREDENTIALS")
+        ]
+        max_fails = max(max_fails, len(ip_pw_fails))
 
         if user_id:
             user_res = (
                 admin.table("login_attempts")
-                .select("id")
+                .select("id,reason")
                 .eq("user_id", user_id)
                 .eq("success", False)
                 .gte("created_at", cutoff)
-                .limit(Config.MAX_FAILED_ATTEMPTS)
+                .limit(Config.MAX_FAILED_ATTEMPTS * 3)
                 .execute()
             )
-            max_fails = max(max_fails, len(user_res.data or []))
+            uid_pw_fails = [
+                r for r in (user_res.data or []) if str(r.get("reason") or "").startswith("INVALID_CREDENTIALS")
+            ]
+            max_fails = max(max_fails, len(uid_pw_fails))
     except Exception:
         return 0
 
@@ -180,8 +215,8 @@ def _count_recent_failures(admin, user_id: str | None, ip: str) -> int:
 
 
 def _is_locked_out(admin, user_id: str | None, ip: str) -> bool:
-    """Locks login for 15 minutes after MAX_FAILED_ATTEMPTS (8) failures."""
-    return _count_recent_failures(admin, user_id, ip) >= Config.MAX_FAILED_ATTEMPTS
+    """Rate limits repeated wrong passwords without triggering security lockdown."""
+    return _count_wrong_password_failures(admin, user_id, ip) >= Config.MAX_FAILED_ATTEMPTS
 
 
 def _record_and_fail(
@@ -193,19 +228,42 @@ def _record_and_fail(
     message: str,
     append_remaining: bool = True,
     device_class: str = "desktop",
+    profile: dict | None = None,
+    post_password: bool = False,
 ):
-    """Records failure reason code + device class, computes remaining attempts, and locks out on 8th failure."""
+    """
+    Records failure reason code + device class:
+    - Wrong-password attempts (post_password=False) use IP/account rate limit and NEVER start a lockdown.
+    - Post-password keystroke failures (post_password=True) increment the keystroke counter toward 8 -> 423 ACCOUNT_LOCKDOWN.
+    """
     _record_attempt(admin, user_id, ip, False, format_attempt_reason(code, device_class))
-    fails = _count_recent_failures(admin, user_id, ip)
-    remaining = max(0, Config.MAX_FAILED_ATTEMPTS - fails)
 
-    if remaining <= 0:
-        return _error(
-            429,
-            "ACCOUNT_LOCKED",
-            f"Too many failed attempts. Login locked for {Config.LOCKOUT_WINDOW_MINUTES} minutes.",
-            {"remainingAttempts": 0},
-        )
+    if post_password and profile and user_id:
+        ks_fails = count_post_password_keystroke_fails(admin, user_id)
+        remaining = max(0, Config.LOCKDOWN_KEYSTROKE_FAILS - ks_fails)
+        if remaining <= 0:
+            lock_info = start_lockdown(
+                admin,
+                profile,
+                gateway="keystroke",
+                ip=ip,
+                device_class=device_class,
+                user_agent=request.headers.get("User-Agent", ""),
+            )
+            return _lockdown_error_response(
+                lock_info,
+                "Too many failed keystroke attempts. Security lockdown activated.",
+            )
+    else:
+        pw_fails = _count_wrong_password_failures(admin, user_id, ip)
+        remaining = max(0, Config.MAX_FAILED_ATTEMPTS - pw_fails)
+        if remaining <= 0:
+            return _error(
+                429,
+                "ACCOUNT_LOCKED",
+                f"Too many wrong passwords. Login rate-limited for {Config.LOCKOUT_WINDOW_MINUTES} minutes.",
+                {"remainingAttempts": 0},
+            )
 
     full_msg = (
         f"{message} ({remaining} attempt{'s' if remaining != 1 else ''} remaining.)"
@@ -616,7 +674,16 @@ def login():
     profile = (res.data or [None])[0]
     user_id = profile["id"] if profile else None
 
-    # 1. Lockout check (8 failures in 15 min)
+    # 0. Active server lockdown guard: reject immediately with 423 and skip all remaining checks
+    if user_id:
+        active_lock = get_active_lockdown_for_user(admin, user_id)
+        if active_lock:
+            return _lockdown_error_response(
+                serialize_lockdown_payload(active_lock),
+                "Account is currently under Security Lockdown.",
+            )
+
+    # 1. Wrong-password rate limit check (never triggers red-screen lockdown)
     if _is_locked_out(admin, user_id, ip):
         return _error(
             429,
@@ -625,7 +692,7 @@ def login():
             {"remainingAttempts": 0},
         )
 
-    # 2. Password wrong (generic message never reveals which field failed)
+    # 2. Password wrong (generic message never reveals which field failed; never increments lockdown counter)
     if not profile or not verify_user_password(profile["email"], data.password):
         return _record_and_fail(
             admin,
@@ -635,6 +702,8 @@ def login():
             "INVALID_CREDENTIALS",
             "Invalid credentials.",
             device_class=device_class,
+            profile=None,
+            post_password=False,
         )
 
     # Accounts enrolled on mobile without a keystroke template must use OTP ZEN or enroll from desktop
@@ -650,7 +719,7 @@ def login():
             device_class=device_class,
         )
 
-    # 3. Phrase not exact
+    # 3. Phrase not exact (counts toward post-password keystroke lockdown)
     if data.phrase != Config.ENROLLMENT_PHRASE:
         return _record_and_fail(
             admin,
@@ -660,19 +729,24 @@ def login():
             "PHRASE_MISMATCH",
             "Phrase not exact. Fix any typos and try again.",
             device_class=device_class,
+            profile=profile,
+            post_password=True,
         )
 
-    # 4. Validate raw events
+    # 4. Validate raw events (counts toward post-password keystroke lockdown)
     raw_events = [e.model_dump() for e in data.events]
     ok_events, reason = validate_raw_events(
         raw_events, Config.ENROLLMENT_PHRASE, Config.MIN_PHRASE_TOTAL_MS
     )
     if not ok_events:
-        return _record_and_fail(admin, user_id, ip, 422, "INVALID_KEYSTROKES", reason, device_class=device_class)
+        return _record_and_fail(
+            admin, user_id, ip, 422, "INVALID_KEYSTROKES", reason,
+            device_class=device_class, profile=profile, post_password=True,
+        )
 
     server_wpm = recompute_wpm_from_events(raw_events, len(Config.ENROLLMENT_PHRASE))
 
-    # 5. Speed < 65 -> 403 TOO_SLOW
+    # 5. Speed < 65 -> 403 TOO_SLOW (counts toward post-password keystroke lockdown)
     if server_wpm < Config.MIN_ELIGIBLE_WPM:
         save_keystroke_session_async(
             admin, user_id=user_id, kind="login", passed=False, events=raw_events,
@@ -686,9 +760,11 @@ def login():
             "TOO_SLOW",
             "Try a bit faster, you can do it.",
             device_class=device_class,
+            profile=profile,
+            post_password=True,
         )
 
-    # 6. Speed 65 to 74 -> 403 BELOW_MFBAS
+    # 6. Speed 65 to 74 -> 403 BELOW_MFBAS (counts toward post-password keystroke lockdown)
     if server_wpm < Config.MIN_MFBAS_WPM:
         save_keystroke_session_async(
             admin, user_id=user_id, kind="login", passed=False, events=raw_events,
@@ -702,9 +778,11 @@ def login():
             "BELOW_MFBAS",
             "A little faster and you are in.",
             device_class=device_class,
+            profile=profile,
+            post_password=True,
         )
 
-    # 7. Speed outside locked band (Formula 4: max(75, band_start - 2) <= login_wpm <= band_end + 2)
+    # 7. Speed outside locked band (Formula 4: counts toward post-password keystroke lockdown)
     band_start, band_end = get_band_bounds_by_name(profile["tier"])
     if Config.ENFORCE_BAND_MATCH and not is_wpm_in_tier(server_wpm, profile["tier"]):
         save_keystroke_session_async(
@@ -716,7 +794,10 @@ def login():
             msg = f"Minimum speed is {int(low)}+ WPM for Phantom. Type at your natural pace."
         else:
             msg = f"Your range is {int(band_start)} to {int(band_end)}. Type at your natural pace."
-        return _record_and_fail(admin, user_id, ip, 403, "TIER_SPEED_MISMATCH", msg, device_class=device_class)
+        return _record_and_fail(
+            admin, user_id, ip, 403, "TIER_SPEED_MISMATCH", msg,
+            device_class=device_class, profile=profile, post_password=True,
+        )
 
     # 8. Decrypt template, reject replayed hash, and run light scale-invariant rhythm check (score >= 50)
     try:
@@ -766,6 +847,8 @@ def login():
             "INVALID_KEYSTROKES",
             "Replayed keystroke sample rejected. Type the phrase fresh.",
             device_class=device_class,
+            profile=profile,
+            post_password=True,
         )
 
     score = match_template(
@@ -788,6 +871,8 @@ def login():
             "PATTERN_MISMATCH",
             "Almost there. Type naturally and try again.",
             device_class=device_class,
+            profile=profile,
+            post_password=True,
         )
 
     # 9. Pass -> adapt template (0.85 * old + 0.15 * cur), re-encrypt with fresh nonce, never alter band/enrolled_wpm
@@ -910,11 +995,19 @@ def me():
 def session_state():
     """
     Quiet boot-time session probe returning HTTP 200 even when anonymous,
-    preventing DevTools red 401 console errors on public routes while /me stays strict 401.
+    and surfacing any active Security Lockdown so open Dashboard tabs immediately lock out.
     """
-    user, csrf_token, auth_method = resolve_optional_session()
+    user, csrf_token, auth_method, active_lock = resolve_optional_session_with_lockdown()
     if not user:
-        return jsonify({"authenticated": False, "csrfToken": "", "user": None}), 200
+        payload = {"authenticated": False, "csrfToken": "", "user": None}
+        if active_lock and active_lock.get("active"):
+            payload["lockdown"] = active_lock
+        resp = make_response(jsonify(payload), 200)
+        if active_lock and active_lock.get("active"):
+            _clear_session_cookies(resp)
+            if active_lock.get("lockdown_id") and active_lock.get("locked_until"):
+                set_lockdown_cookie(resp, active_lock["lockdown_id"], active_lock["locked_until"])
+        return resp
 
     enrollment_status = user.get("enrollment_status") or "full"
     if enrollment_status == "otp_only" or user.get("tier") == "OTP Only":

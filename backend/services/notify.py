@@ -16,6 +16,7 @@ from services.email_templates import (
     build_email_change_notice_email,
     build_email_change_otp_email,
     build_keystroke_reset_email,
+    build_lockdown_email,
     build_login_email,
     build_otp_email,
     build_password_changed_email,
@@ -269,3 +270,12 @@ def send_email_change_notice_email(user: dict, old_email: str, new_email: str, c
         return False
     subject, html_body, text_body = build_email_change_notice_email(user, old_email, new_email, ctx)
     return _enqueue("email_change_notice", old_email, subject, html_body, text_body)
+
+
+def send_lockdown_email(user: dict, ctx: dict | None = None) -> bool:
+    """Dispatches Security Lockdown email asynchronously cleanly without delaying 423 response."""
+    recipient = user.get("email")
+    if not recipient or not is_mail_configured():
+        return False
+    subject, html_body, text_body = build_lockdown_email(user, ctx)
+    return _enqueue("security_lockdown", recipient, subject, html_body, text_body)

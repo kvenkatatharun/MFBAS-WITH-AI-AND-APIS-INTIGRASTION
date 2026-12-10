@@ -1,5 +1,5 @@
 import { Suspense, lazy, startTransition, useCallback, useEffect, useState } from 'react';
-import { Navigate, Route, Routes, useNavigate } from 'react-router-dom';
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { Shield } from 'lucide-react';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import CustomCursor from './components/CustomCursor';
@@ -9,6 +9,11 @@ import ScrollProgress from './components/ScrollProgress';
 import { WebGLFallbackBackground } from './components/CanvasErrorBoundary';
 import { AuthProvider } from './context/AuthContext';
 import { ToastProvider } from './context/ToastContext';
+import {
+  getLockdownSnapshot,
+  initLockdownBootCheck,
+  subscribeLockdown,
+} from './utils/lockdownStore';
 import useActiveSection from './hooks/useActiveSection';
 import useIsMobile from './hooks/useIsMobile';
 import useLenis from './hooks/useLenis';
@@ -26,6 +31,8 @@ const Register = lazy(() => import('./pages/Register'));
 const Login = lazy(() => import('./pages/Login'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const ResetPassword = lazy(() => import('./pages/ResetPassword'));
+const LockdownScreen = lazy(() => import('./components/LockdownScreen'));
+const LockdownDecidePage = lazy(() => import('./pages/LockdownDecidePage'));
 
 function GlassSectionLoader({ label }) {
   return (
@@ -161,33 +168,70 @@ function LandingPage() {
   );
 }
 
+function LockdownGate({ children }) {
+  const location = useLocation();
+  const [lockState, setLockState] = useState(() => getLockdownSnapshot());
+
+  useEffect(() => {
+    const unsub = subscribeLockdown(setLockState);
+    void initLockdownBootCheck();
+    return unsub;
+  }, []);
+
+  // Permit email decision confirmation route ONLY when arriving via an email token query param (?t=...)
+  const hasDecisionToken =
+    location.pathname === '/lockdown/decide' &&
+    Boolean(new URLSearchParams(location.search).get('t')?.trim());
+
+  // Only show startup check spinner if a stored lockdown hint indicates this browser was locked
+  if (lockState.bootChecking && !hasDecisionToken) {
+    return <GlassSectionLoader label="Checking Security State..." />;
+  }
+
+  const showOverlay = (lockState.active || Boolean(lockState.endedReason)) && !hasDecisionToken;
+
+  return (
+    <>
+      {showOverlay ? null : children}
+      {showOverlay && (
+        <Suspense fallback={null}>
+          <LockdownScreen />
+        </Suspense>
+      )}
+    </>
+  );
+}
+
 export default function App() {
   return (
     <ToastProvider>
       <AuthProvider>
-        <Suspense fallback={<GlassSectionLoader label="Loading MFBAS Workspace..." />}>
-          <Routes>
-            <Route path="/" element={<LandingPage />} />
+        <LockdownGate>
+          <Suspense fallback={<GlassSectionLoader label="Loading MFBAS Workspace..." />}>
+            <Routes>
+              <Route path="/" element={<LandingPage />} />
 
-            <Route path="/auth" element={<AuthLayout />}>
-              <Route index element={<Navigate to="register" replace />} />
-              <Route path="register" element={<Register />} />
-              <Route path="login" element={<Login />} />
-              <Route path="forgot-password" element={<Login initialForgot />} />
-              <Route
-                path="dashboard"
-                element={
-                  <ProtectedRoute>
-                    <Dashboard />
-                  </ProtectedRoute>
-                }
-              />
-            </Route>
+              <Route path="/auth" element={<AuthLayout />}>
+                <Route index element={<Navigate to="register" replace />} />
+                <Route path="register" element={<Register />} />
+                <Route path="login" element={<Login />} />
+                <Route path="forgot-password" element={<Login initialForgot />} />
+                <Route
+                  path="dashboard"
+                  element={
+                    <ProtectedRoute>
+                      <Dashboard />
+                    </ProtectedRoute>
+                  }
+                />
+              </Route>
 
-            <Route path="/reset-password" element={<ResetPassword />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Suspense>
+              <Route path="/lockdown/decide" element={<LockdownDecidePage />} />
+              <Route path="/reset-password" element={<ResetPassword />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
+        </LockdownGate>
       </AuthProvider>
     </ToastProvider>
   );

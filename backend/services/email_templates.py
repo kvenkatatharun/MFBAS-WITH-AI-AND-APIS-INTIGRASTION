@@ -599,3 +599,132 @@ def build_email_change_notice_email(user: dict, old_email: str, new_email: str, 
     ]
     html_body, text_body = render_email(subject, blocks, include_about=False, show_dashboard_button=False)
     return subject, html_body, text_body
+
+
+def build_lockdown_email(user: dict, ctx: dict | None = None) -> tuple[str, str, str]:
+    """
+    Purple MFBAS base template with a deep red security alert accent:
+    - Sent asynchronously when 8 post-password Keystroke failures or 1 wrong OTP ZEN triggers lockdown
+    - Contains two min-44px bulletproof table buttons ([ IT'S ME ] violet, [ NO, NOT ME ] muted red)
+    - Uses FRONTEND_URL links exclusively; escapes all dynamic values; zero passwords/codes/timings
+    """
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    ua_raw = info.get("user_agent")
+    browser_os = parse_user_agent(ua_raw)
+    device_cls = info.get("device_class") or classify_device_from_headers(ua_raw, hint=None)
+    device_browser = f"{device_display_label(device_cls)} - {browser_os}"
+    ip_addr = str(info.get("ip") or "Unknown")
+    gateway_label = "OTP ZEN" if info.get("gateway") == "otp_zen" else "Keystroke Analysis"
+
+    its_me_url = str(info.get("its_me_url") or f"{Config.FRONTEND_URL}/auth/login")
+    not_me_url = str(info.get("not_me_url") or f"{Config.FRONTEND_URL}/auth/login?forgot=1")
+
+    subject = "Security alert: too many login attempts on your MFBAS account"
+
+    body_html = f"""
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0"
+        style="margin:0 0 16px 0;background-color:#2C0A14;border:1px solid #B54A5B;border-radius:12px;">
+        <tr>
+          <td style="padding:14px 16px;">
+            <div style="font-size:11px;font-weight:700;letter-spacing:1.8px;text-transform:uppercase;color:#F0A3B0;margin-bottom:4px;">
+              SECURITY LOCKDOWN TRIGGERED
+            </div>
+            <h1 style="margin:0 0 8px 0;font-size:20px;line-height:1.35;font-weight:700;color:#F5F3FA;">
+              Hi {_esc(username)}, protect your Dashboard
+            </h1>
+            <p style="margin:0;font-size:14px;line-height:1.6;color:#F2DCE2;">
+              Your account has too many login attempts to the Dashboard. For your protection, it is locked for 2 minutes.
+            </p>
+          </td>
+        </tr>
+      </table>
+
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0"
+        style="margin:0 0 18px 0;background-color:#130D24;border:1px solid #533D8B;border-radius:12px;">
+        <tr>
+          <td style="padding:12px 16px;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+              <tr>
+                <td style="padding:7px 10px 7px 0;font-size:12px;font-weight:600;color:#B9A7E8;border-bottom:1px solid #2F2352;width:36%;">Alert Time</td>
+                <td style="padding:7px 0;font-size:13px;color:#F5F3FA;border-bottom:1px solid #2F2352;">{_esc(timestamp_str)}</td>
+              </tr>
+              <tr>
+                <td style="padding:7px 10px 7px 0;font-size:12px;font-weight:600;color:#B9A7E8;border-bottom:1px solid #2F2352;width:36%;">Gateway</td>
+                <td style="padding:7px 0;font-size:13px;color:#F5F3FA;border-bottom:1px solid #2F2352;">{_esc(gateway_label)}</td>
+              </tr>
+              <tr>
+                <td style="padding:7px 10px 7px 0;font-size:12px;font-weight:600;color:#B9A7E8;border-bottom:1px solid #2F2352;width:36%;">Device &amp; Browser</td>
+                <td style="padding:7px 0;font-size:13px;color:#F5F3FA;border-bottom:1px solid #2F2352;">{_esc(device_browser)}</td>
+              </tr>
+              <tr>
+                <td style="padding:7px 10px 7px 0;font-size:12px;font-weight:600;color:#B9A7E8;width:36%;">IP Address</td>
+                <td style="padding:7px 0;font-size:13px;color:#F5F3FA;">{_esc(ip_addr)}</td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:6px 0 14px 0;">
+        <tr>
+          <td align="left" valign="top" style="padding:0 8px 10px 0;">
+            <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+              <tr>
+                <td align="center" bgcolor="#6B4FBB"
+                  style="border-radius:12px;background-color:#6B4FBB;border:1px solid #B9A7E8;mso-padding-alt:12px 22px;">
+                  <a href="{_esc(its_me_url)}" target="_blank"
+                    style="display:inline-block;min-width:156px;min-height:44px;line-height:44px;padding:0 22px;font-family:'Segoe UI',Arial,sans-serif;font-size:14px;font-weight:700;letter-spacing:0.6px;color:#F5F3FA;text-decoration:none;text-align:center;">
+                    IT'S ME
+                  </a>
+                </td>
+              </tr>
+            </table>
+          </td>
+          <td align="left" valign="top" style="padding:0 0 10px 0;">
+            <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+              <tr>
+                <td align="center" bgcolor="#8E293D"
+                  style="border-radius:12px;background-color:#8E293D;border:1px solid #E39BB8;mso-padding-alt:12px 22px;">
+                  <a href="{_esc(not_me_url)}" target="_blank"
+                    style="display:inline-block;min-width:156px;min-height:44px;line-height:44px;padding:0 22px;font-family:'Segoe UI',Arial,sans-serif;font-size:14px;font-weight:700;letter-spacing:0.6px;color:#F5F3FA;text-decoration:none;text-align:center;">
+                    NO, NOT ME
+                  </a>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+
+      <p style="margin:6px 0 0 0;font-size:13px;line-height:1.55;color:#E5DFF5;">
+        If you do nothing, the lock ends in 2 minutes. If this was not you, choose NOT ME and reset your password.
+      </p>
+    """
+
+    html_body = _EMAIL_SHELL_TEMPLATE.substitute(
+        safe_title=_esc(subject),
+        body_content=body_html,
+    )
+    text_body = "\n".join(
+        [
+            "MFBAS - Multi-Factor Biometric Authentication System",
+            "",
+            subject,
+            "Your account has too many login attempts to the Dashboard. For your protection, it is locked for 2 minutes.",
+            "",
+            f"- Alert Time: {timestamp_str}",
+            f"- Gateway: {gateway_label}",
+            f"- Device & Browser: {device_browser}",
+            f"- IP Address: {ip_addr}",
+            "",
+            f"IT'S ME (clear lock): {its_me_url}",
+            f"NO, NOT ME (extend 5 min & reset password): {not_me_url}",
+            "",
+            "If you do nothing, the lock ends in 2 minutes. If this was not you, choose NOT ME and reset your password.",
+            "",
+            "This is an automated security message from MFBAS. Please do not reply.",
+        ]
+    )
+    return subject, html_body, text_body

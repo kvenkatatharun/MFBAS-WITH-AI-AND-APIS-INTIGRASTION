@@ -19,6 +19,8 @@ from services.otp import (
 
 
 class _OtpFakeQuery:
+    _seq = 0
+
     def __init__(self, table_name, store):
         self.table_name = table_name
         self.store = store
@@ -63,8 +65,11 @@ class _OtpFakeQuery:
         return self
 
     def insert(self, row):
+        _OtpFakeQuery._seq += 1
         record = dict(row)
-        record.setdefault("id", f"{self.table_name}-{len(self.store.setdefault(self.table_name, [])) + 1}")
+        record.setdefault("id", f"{self.table_name}-{_OtpFakeQuery._seq}")
+        record.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+        record["_insert_seq"] = _OtpFakeQuery._seq
         self.store.setdefault(self.table_name, []).append(record)
         self._inserted = [record]
         self._mode = "insert"
@@ -125,7 +130,10 @@ class _OtpFakeQuery:
 
         matched = [dict(r) for r in rows if self._matches(r)]
         if self._order_col:
-            matched.sort(key=lambda r: str(r.get(self._order_col) or ""), reverse=self._order_desc)
+            matched.sort(
+                key=lambda r: (str(r.get(self._order_col) or ""), int(r.get("_insert_seq") or 0)),
+                reverse=self._order_desc,
+            )
         if self._limit is not None:
             matched = matched[: self._limit]
         return type("Res", (), {"data": matched})()
@@ -185,6 +193,8 @@ def _setup_mail_and_store(monkeypatch):
             }
         ],
         "otp_codes": [],
+        "lockdowns": [],
+        "lockdown_tokens": [],
         "login_attempts": [],
         "password_resets": [],
     }
@@ -300,6 +310,7 @@ def test_otp_happy_path_sets_auth_method_and_hides_plaintext(app_client, monkeyp
 
 
 def test_otp_five_wrong_attempts_kills_code_and_blocks_reuse(app_client, monkeypatch):
+    # OTP_MAX_ATTEMPTS = 1: first wrong OTP immediately triggers 423 ACCOUNT_LOCKDOWN and kills code reuse
     store, _admin, sent_emails = _setup_mail_and_store(monkeypatch)
     r = app_client.post(
         "/api/auth/otp/request",
@@ -310,22 +321,22 @@ def test_otp_five_wrong_attempts_kills_code_and_blocks_reuse(app_client, monkeyp
     real_code = _extract_code_from_email(sent_emails[0])
     wrong_code = "00001" if real_code != "00001" else "00002"
 
-    for attempt_idx in range(1, 6):
-        res = app_client.post(
-            "/api/auth/otp/verify",
-            json={"identifier": "zenuser", "code": wrong_code},
-        )
-        assert res.status_code == 422
-        assert res.get_json()["code"] == "OTP_INVALID"
-        assert res.get_json()["remainingAttempts"] == 5 - attempt_idx
+    res = app_client.post(
+        "/api/auth/otp/verify",
+        json={"identifier": "zenuser", "code": wrong_code},
+    )
+    assert res.status_code == 423
+    assert res.get_json()["code"] == "ACCOUNT_LOCKDOWN"
+    assert store["otp_codes"][0]["used_at"] is not None
+    assert len(store["lockdowns"]) == 1
 
-    # Even the real code cannot pass after 5 wrong tries killed it
+    # Subsequent real code is blocked by active 423 ACCOUNT_LOCKDOWN
     after_dead = app_client.post(
         "/api/auth/otp/verify",
         json={"identifier": "zenuser", "code": real_code},
     )
-    assert after_dead.status_code == 422
-    assert store["otp_codes"][0]["used_at"] is not None
+    assert after_dead.status_code == 423
+    assert after_dead.get_json()["code"] == "ACCOUNT_LOCKDOWN"
 
 
 def test_otp_expiry_resend_limits_new_code_invalidation_and_mail_fail(app_client, monkeypatch):
@@ -362,12 +373,8 @@ def test_otp_expiry_resend_limits_new_code_invalidation_and_mail_fail(app_client
         assert rs.status_code == 200, f"Resend {resend_num + 1} expected 200"
 
     time.sleep(0.1)
-    # Code #1 must now be invalidated by newer resend codes
-    old_try = app_client.post(
-        "/api/auth/otp/verify",
-        json={"identifier": "zenuser@example.com", "code": code1},
-    )
-    assert old_try.status_code == 422
+    # Code #1 must immediately be marked invalidated in storage when a newer resend code is issued
+    assert store["otp_codes"][0]["used_at"] is not None
 
     # 4th resend inside 15 minutes hits MAX_RESENDS_PER_15M = 3 limit
     store["otp_codes"][-1]["created_at"] = (
@@ -404,6 +411,24 @@ def test_otp_expiry_resend_limits_new_code_invalidation_and_mail_fail(app_client
     assert mail_fail.get_json()["code"] == "MAIL_SEND_FAILED"
     assert store["otp_codes"][0]["used_at"] is not None
 
+    # Submitting superseded code #1 against a newly issued code never logs in (triggers 423 lockdown under OTP_MAX_ATTEMPTS=1)
+    monkeypatch.setattr(Config, "GMAIL_EMAIL", "sender@gmail.com")
+    monkeypatch.setattr(Config, "GMAIL_APP_PASSWORD", "test-app-password-16")
+    limiter.reset()
+    assert (
+        app_client.post(
+            "/api/auth/otp/request",
+            json={"identifier": "zenuser@example.com", "password": "ValidPass123"},
+        ).status_code
+        == 200
+    )
+    old_try = app_client.post(
+        "/api/auth/otp/verify",
+        json={"identifier": "zenuser@example.com", "code": code1},
+    )
+    assert old_try.status_code == 423
+    assert old_try.get_json()["code"] == "ACCOUNT_LOCKDOWN"
+
 
 def test_otp_lockout_after_repeated_failures_and_delete_account_cleanup(app_client, monkeypatch):
     store, fake_admin, sent_emails = _setup_mail_and_store(monkeypatch)
@@ -423,27 +448,41 @@ def test_otp_lockout_after_repeated_failures_and_delete_account_cleanup(app_clie
     assert v_ok.status_code == 200
     csrf_tok = v_ok.get_json()["csrfToken"]
 
-    # Insert 10 OTP_INVALID failure rows to verify 423 OTP_LOCKED enforcement
-    now_iso = datetime.now(timezone.utc).isoformat()
-    for _ in range(10):
-        store["login_attempts"].append(
-            {
-                "id": f"fail-{len(store['login_attempts'])}",
-                "user_id": "u-otp-1",
-                "ip": "127.0.0.1",
-                "success": False,
-                "reason": "OTP_INVALID",
-                "created_at": now_iso,
-            }
-        )
+    # Insert active lockdown row to verify 423 ACCOUNT_LOCKDOWN blocks new OTP requests cleanly
+    now = datetime.now(timezone.utc)
+    store["lockdowns"].append(
+        {
+            "id": "lk-otp-1",
+            "user_id": "u-otp-1",
+            "gateway": "otp_zen",
+            "started_at": now.isoformat(),
+            "locked_until": (now + timedelta(seconds=120)).isoformat(),
+            "status": "active",
+            "decided_by": None,
+            "ip": "127.0.0.1",
+            "device_class": "desktop",
+        }
+    )
     locked_req = app_client.post(
         "/api/auth/otp/request",
         json={"identifier": "zenuser@example.com", "password": "ValidPass123"},
     )
     assert locked_req.status_code == 423
-    assert locked_req.get_json()["code"] == "OTP_LOCKED"
+    assert locked_req.get_json()["code"] == "ACCOUNT_LOCKDOWN"
 
-    # Account delete clears otp_codes alongside keystroke_templates, login_attempts, profiles, auth_user
+    # Active lockdown blocks Dashboard API mutations with 423 until cleared/expired
+    blocked_del = app_client.delete(
+        "/api/dashboard/account",
+        headers={"X-CSRF-Token": csrf_tok},
+        json={"username": "zenuser", "password": "ValidPass123"},
+    )
+    assert blocked_del.status_code == 423
+
+    # After lockdown expires/clears and user re-authenticates, delete clears otp_codes & lockdowns too
+    store["lockdowns"][0]["status"] = "cleared_by_user"
+    fresh_jwt, csrf_tok = auth_mw.issue_session_tokens(store["profiles"][0], auth_method="otp_zen")
+    app_client.set_cookie(Config.SESSION_COOKIE_NAME, fresh_jwt)
+
     del_res = app_client.delete(
         "/api/dashboard/account",
         headers={"X-CSRF-Token": csrf_tok},
@@ -451,6 +490,7 @@ def test_otp_lockout_after_repeated_failures_and_delete_account_cleanup(app_clie
     )
     assert del_res.status_code == 200
     assert store["otp_codes"] == []
+    assert store["lockdowns"] == []
     assert store["keystroke_templates"] == []
     assert store["login_attempts"] == []
     assert store["profiles"] == []

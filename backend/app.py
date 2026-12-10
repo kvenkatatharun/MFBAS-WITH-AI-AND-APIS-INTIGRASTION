@@ -18,6 +18,7 @@ from extensions import limiter
 from routes.analytics import analytics_bp
 from routes.auth import auth_bp
 from routes.dashboard import dashboard_bp
+from routes.lockdown import lockdown_bp
 from routes.otp import otp_bp
 from routes.profile import profile_bp
 from services.notify import warm_mail_workers
@@ -72,6 +73,7 @@ def create_app() -> Flask:
     app.register_blueprint(otp_bp)
     app.register_blueprint(profile_bp)
     app.register_blueprint(analytics_bp)
+    app.register_blueprint(lockdown_bp)
 
     @app.after_request
     def apply_security_headers(response):

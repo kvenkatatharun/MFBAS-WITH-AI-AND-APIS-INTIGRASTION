@@ -23,11 +23,20 @@ export const MAX_FAILED_ATTEMPTS = 8;
 // OTP ZEN Gateway Rules (mirrored by backend/config.py)
 export const OTP_LENGTH = 5;
 export const OTP_TTL_SECONDS = 300;
-export const OTP_MAX_ATTEMPTS = 5;
+export const OTP_MAX_ATTEMPTS = 1; // 1 wrong OTP code starts account lockdown immediately
 export const OTP_RESEND_COOLDOWN_SECONDS = 30;
 export const OTP_MAX_RESENDS_PER_15M = 3;
 export const OTP_LOCKOUT_MINUTES = 15;
 export const ALLOW_MOBILE_REGISTER = true;
+
+// Server-Authoritative Security Lockdown & Siren Constants
+export const LOCKDOWN_KEYSTROKE_FAILS = 8;
+export const LOCKDOWN_SECONDS = 120;
+export const LOCKDOWN_EXTENDED_SECONDS = 300;
+export const LOCKDOWN_EMAIL_TOKEN_TTL = 900;
+export const SIREN_VOLUME = 0.35;
+export const SIREN_PRESET = 'wail'; // 'wail' | 'hilo'
+export const ALLOW_MUTE = false; // Continuous emergency siren cannot be paused/muted until lockdown ends
 
 // Strict internal redirect allow-list for ?next= links from security emails (blocks open redirects)
 const ALLOWED_NEXT_PATHS = new Set(['/auth/dashboard', '/auth/login', '/auth/register']);

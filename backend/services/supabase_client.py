@@ -4,8 +4,8 @@ Uses SUPABASE_SECRET_KEY strictly on the backend.
 Maintains warm singleton clients + pooled keepalive httpx connection for password checks
 to eliminate per-request create_client() TLS/client construction overhead.
 """
-from functools import lru_cache
 import logging
+import threading
 
 import httpx
 from supabase import Client, ClientOptions, create_client
@@ -15,28 +15,39 @@ from services.avatar import ensure_private_avatars_bucket
 
 logger = logging.getLogger("mfbas.supabase")
 
-_AUTH_HTTP_CLIENT: httpx.Client | None = None
+_THREAD_LOCAL = threading.local()
 
 
-def _get_auth_http_client() -> httpx.Client:
-    """Returns pooled persistent httpx.Client shared across password checks."""
-    global _AUTH_HTTP_CLIENT
-    if _AUTH_HTTP_CLIENT is None:
-        _AUTH_HTTP_CLIENT = httpx.Client(
-            timeout=httpx.Timeout(10.0, connect=5.0),
+def _get_thread_httpx_client() -> httpx.Client:
+    """Returns per-thread HTTP/1.1 keepalive httpx.Client so concurrent threads never collide on HTTP/2."""
+    client = getattr(_THREAD_LOCAL, "http_client", None)
+    if client is None or client.is_closed:
+        client = httpx.Client(
+            http2=False,
+            timeout=httpx.Timeout(10.0, connect=4.0),
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         )
-    return _AUTH_HTTP_CLIENT
+        _THREAD_LOCAL.http_client = client
+    return client
 
 
-@lru_cache(maxsize=1)
 def get_admin_client() -> Client:
-    """Returns singleton service-role Supabase client for privileged DB & Auth Admin ops."""
+    """Returns thread-local warm service-role Supabase client using HTTP/1.1 keepalive."""
     if not Config.SUPABASE_URL or not Config.SUPABASE_SECRET_KEY:
         raise RuntimeError("SUPABASE_URL and SUPABASE_SECRET_KEY must be configured.")
 
-    options = ClientOptions(auto_refresh_token=False, persist_session=False)
-    return create_client(Config.SUPABASE_URL, Config.SUPABASE_SECRET_KEY, options=options)
+    cached = getattr(_THREAD_LOCAL, "admin_client", None)
+    if cached is not None:
+        return cached
+
+    options = ClientOptions(
+        auto_refresh_token=False,
+        persist_session=False,
+        httpx_client=_get_thread_httpx_client(),
+    )
+    client = create_client(Config.SUPABASE_URL, Config.SUPABASE_SECRET_KEY, options=options)
+    _THREAD_LOCAL.admin_client = client
+    return client
 
 
 def warm_supabase_clients() -> None:
@@ -46,7 +57,7 @@ def warm_supabase_clients() -> None:
     try:
         admin = get_admin_client()
         admin.table("profiles").select("id").limit(1).execute()
-        _get_auth_http_client().get(
+        _get_thread_httpx_client().get(
             f"{Config.SUPABASE_URL.rstrip('/')}/auth/v1/health",
             headers={"apikey": Config.SUPABASE_SECRET_KEY},
         )
@@ -58,26 +69,38 @@ def warm_supabase_clients() -> None:
 
 def verify_user_password(email: str, password: str) -> bool:
     """
-    Verifies user email & password via pooled keepalive GoTrue request without
+    Verifies user email & password via thread-local HTTP/1.1 keepalive GoTrue request without
     creating a brand-new Supabase client on every request.
     """
     if not email or not password or not Config.SUPABASE_URL or not Config.SUPABASE_SECRET_KEY:
         return False
-    try:
-        resp = _get_auth_http_client().post(
-            f"{Config.SUPABASE_URL.rstrip('/')}/auth/v1/token?grant_type=password",
-            headers={
-                "apikey": Config.SUPABASE_SECRET_KEY,
-                "Content-Type": "application/json",
-            },
-            json={"email": email, "password": password},
-        )
-        if resp.status_code != 200:
+    url = f"{Config.SUPABASE_URL.rstrip('/')}/auth/v1/token?grant_type=password"
+    headers = {
+        "apikey": Config.SUPABASE_SECRET_KEY,
+        "Content-Type": "application/json",
+    }
+    payload = {"email": email, "password": password}
+    for attempt in range(2):
+        try:
+            resp = _get_thread_httpx_client().post(url, headers=headers, json=payload)
+            if resp.status_code != 200:
+                return False
+            data = resp.json()
+            return bool(data.get("user") or data.get("access_token"))
+        except Exception:
+            # Recycle dropped keepalive socket once on stale connection before failing
+            if attempt == 0:
+                try:
+                    old = getattr(_THREAD_LOCAL, "http_client", None)
+                    if old is not None and not old.is_closed:
+                        old.close()
+                except Exception:
+                    pass
+                _THREAD_LOCAL.http_client = None
+                _THREAD_LOCAL.admin_client = None
+                continue
             return False
-        data = resp.json()
-        return bool(data.get("user") or data.get("access_token"))
-    except Exception:
-        return False
+    return False
 
 
 def classify_supabase_error(exc: Exception, default_code: str = "DATABASE_ERROR", default_message: str = "Unable to access Supabase database.") -> tuple[int, str, str]:
@@ -97,6 +120,12 @@ def classify_supabase_error(exc: Exception, default_code: str = "DATABASE_ERROR"
                 503,
                 "SCHEMA_NOT_READY",
                 "Analytics table 'keystroke_sessions' is missing. Run the updated backend/supabase_migration.sql in your Supabase SQL Editor.",
+            )
+        if "lockdowns" in err_str or "lockdown_tokens" in err_str:
+            return (
+                503,
+                "SCHEMA_NOT_READY",
+                "Security lockdown tables are missing. Run the updated backend/supabase_migration.sql in your Supabase SQL Editor.",
             )
         return (
             503,

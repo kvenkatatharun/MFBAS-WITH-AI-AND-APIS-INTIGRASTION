@@ -11,9 +11,14 @@ import time
 from functools import wraps
 
 import jwt
-from flask import g, jsonify, request
+from flask import g, jsonify, make_response, request
 
 from config import Config
+from services.lockdown import (
+    get_active_lockdown_for_user,
+    serialize_lockdown_payload,
+    set_lockdown_cookie,
+)
 from services.supabase_client import classify_supabase_error, get_admin_client
 
 _REVOKED_LOCK = threading.Lock()
@@ -131,10 +136,22 @@ def _resolve_session(require_csrf: bool = False):
         return False, None, "", "keystroke", (401, "UNAUTHORIZED", "Session no longer valid.")
 
     profile = rows[0]
+    auth_method = "otp_zen" if claims.get("am") == "otp_zen" else "keystroke"
+    # Check active lockdown BEFORE session_version so stale Dashboard tabs trigger 423 red screen immediately
+    active_lock = get_active_lockdown_for_user(admin, profile.get("id"))
+    if active_lock:
+        lock_payload = serialize_lockdown_payload(active_lock)
+        return (
+            False,
+            None,
+            "",
+            auth_method,
+            (423, "ACCOUNT_LOCKDOWN", "Account is currently under Security Lockdown.", lock_payload),
+        )
+
     if int(profile.get("session_version", 1)) != int(claims.get("sv", -1)):
         return False, None, "", "keystroke", (401, "SESSION_REVOKED", "Session revoked. Please log in again.")
 
-    auth_method = "otp_zen" if claims.get("am") == "otp_zen" else "keystroke"
     return True, profile, claims.get("csrf", ""), auth_method, None
 
 
@@ -146,16 +163,38 @@ def resolve_optional_session():
     return profile, csrf_token, auth_method
 
 
+def resolve_optional_session_with_lockdown():
+    """Returns (profile, csrf_token, auth_method, lock_payload_or_none) so /session syncs active locks."""
+    ok, profile, csrf_token, auth_method, err = _resolve_session(require_csrf=False)
+    if not ok:
+        if err and err[0] == 423 and len(err) >= 4:
+            return None, "", "keystroke", err[3]
+        return None, "", "keystroke", None
+    return profile, csrf_token, auth_method, None
+
+
 def auth_required(require_csrf: bool = True):
-    """Decorator enforcing valid httpOnly session cookie and optional CSRF check."""
+    """Decorator enforcing valid httpOnly session cookie, active lockdown check, and optional CSRF check."""
 
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
             ok, profile, csrf_token, auth_method, err = _resolve_session(require_csrf=require_csrf)
             if not ok:
-                status, code, message = err
-                return jsonify({"code": code, "message": message}), status
+                status = err[0]
+                code = err[1]
+                message = err[2]
+                payload = {"code": code, "message": message}
+                extra = err[3] if len(err) >= 4 and isinstance(err[3], dict) else None
+                if status == 423 and extra:
+                    payload.update(extra)
+                    resp = make_response(jsonify(payload), 423)
+                    resp.delete_cookie(Config.SESSION_COOKIE_NAME, path="/")
+                    resp.delete_cookie(Config.CSRF_COOKIE_NAME, path="/")
+                    if extra.get("lockdown_id") and extra.get("locked_until"):
+                        set_lockdown_cookie(resp, extra["lockdown_id"], extra["locked_until"])
+                    return resp
+                return jsonify(payload), status
 
             g.current_user = profile
             g.csrf_token = csrf_token

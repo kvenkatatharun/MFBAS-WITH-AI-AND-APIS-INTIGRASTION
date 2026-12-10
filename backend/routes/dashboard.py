@@ -5,6 +5,7 @@ Protected Dashboard Routes
 - /account (DELETE): full ordered cleanup across all 4 tables + auth.admin.delete_user + retry-safe errors
 """
 import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from flask import Blueprint, current_app, g, jsonify, make_response, request
@@ -37,6 +38,7 @@ from services.supabase_client import (
 )
 
 dashboard_bp = Blueprint("dashboard", __name__, url_prefix="/api/dashboard")
+_SUMMARY_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mfbas-dash-sum")
 
 
 class ResetKeystrokeSchema(BaseModel):
@@ -60,21 +62,31 @@ def summary():
     admin = get_admin_client()
 
     try:
-        tpl_res = (
-            admin.table("keystroke_templates")
-            .select("enrolled_wpm,updated_at")
-            .eq("user_id", user["id"])
-            .limit(1)
-            .execute()
+        # Run template and recent-attempt queries concurrently using per-thread clients
+        def _worker_admin():
+            return get_admin_client() if type(admin).__module__.startswith("supabase") else admin
+
+        fut_tpl = _SUMMARY_POOL.submit(
+            lambda: (
+                _worker_admin().table("keystroke_templates")
+                .select("enrolled_wpm,updated_at")
+                .eq("user_id", user["id"])
+                .limit(1)
+                .execute()
+            )
         )
-        attempts_res = (
-            admin.table("login_attempts")
-            .select("id,ip,success,reason,created_at")
-            .eq("user_id", user["id"])
-            .order("created_at", desc=True)
-            .limit(10)
-            .execute()
+        fut_att = _SUMMARY_POOL.submit(
+            lambda: (
+                _worker_admin().table("login_attempts")
+                .select("id,ip,success,reason,created_at")
+                .eq("user_id", user["id"])
+                .order("created_at", desc=True)
+                .limit(10)
+                .execute()
+            )
         )
+        tpl_res = fut_tpl.result()
+        attempts_res = fut_att.result()
     except Exception as exc:
         status, code, msg = classify_supabase_error(
             exc, default_code="DATABASE_ERROR", default_message="Unable to load dashboard summary."
@@ -260,6 +272,7 @@ def delete_account():
     delete_avatar_object_best_effort(admin, user_id, user.get("avatar_path"))
 
     cleanup_steps = (
+        ("lockdowns", lambda: admin.table("lockdowns").delete().eq("user_id", user_id).execute()),
         ("keystroke_templates", lambda: admin.table("keystroke_templates").delete().eq("user_id", user_id).execute()),
         ("keystroke_sessions", lambda: admin.table("keystroke_sessions").delete().eq("user_id", user_id).execute()),
         ("otp_codes", lambda: admin.table("otp_codes").delete().eq("user_id", user_id).execute()),

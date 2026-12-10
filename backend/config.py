@@ -25,6 +25,7 @@ class Config:
     # Cookie & Session Security
     SESSION_COOKIE_NAME: str = "mfbas_session"
     CSRF_COOKIE_NAME: str = "mfbas_csrf"
+    LOCKDOWN_COOKIE_NAME: str = "mfbas_lockdown"
     COOKIE_SECURE: bool = os.getenv("COOKIE_SECURE", "0") == "1" or (
         FRONTEND_URL.startswith("https://") and not DEBUG
     )
@@ -58,12 +59,21 @@ class Config:
     OTP_PEPPER: str = (os.getenv("OTP_PEPPER") or "").strip()
     OTP_LENGTH: int = int(os.getenv("OTP_LENGTH", "5"))
     OTP_TTL_SECONDS: int = int(os.getenv("OTP_TTL_SECONDS", "300"))
-    OTP_MAX_ATTEMPTS: int = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
+    # One wrong OTP code (after password passed and code issued) triggers lockdown immediately
+    OTP_MAX_ATTEMPTS: int = 1
+    # Signed-in Edit Profile email-change OTP retains multi-try allowance (never locks login)
+    EMAIL_CHANGE_OTP_MAX_ATTEMPTS: int = int(os.getenv("EMAIL_CHANGE_OTP_MAX_ATTEMPTS", "5"))
     OTP_RESEND_COOLDOWN_SECONDS: int = int(os.getenv("OTP_RESEND_COOLDOWN_SECONDS", "30"))
     OTP_MAX_RESENDS_PER_15M: int = int(os.getenv("OTP_MAX_RESENDS_PER_15M", "3"))
     OTP_LOCKOUT_MINUTES: int = int(os.getenv("OTP_LOCKOUT_MINUTES", "15"))
     OTP_REQUESTS_PER_HOUR: int = int(os.getenv("OTP_REQUESTS_PER_HOUR", "10"))
     ALLOW_MOBILE_REGISTER: bool = os.getenv("ALLOW_MOBILE_REGISTER", "1") == "1"
+
+    # Security Lockdown Triggers & Timings
+    LOCKDOWN_KEYSTROKE_FAILS: int = 8      # Post-password keystroke failures triggering lockdown
+    LOCKDOWN_SECONDS: int = 120            # Initial red-screen lockdown duration (2 minutes)
+    LOCKDOWN_EXTENDED_SECONDS: int = 300   # Extended duration when user taps NO, NOT ME (5 minutes)
+    LOCKDOWN_EMAIL_TOKEN_TTL: int = 900    # Single-use email decision token lifetime (15 minutes)
 
     # Enrollment & Phrase Settings
     ENROLLMENT_PHRASE: str = "The quick neon fox jumps over the secure dog."

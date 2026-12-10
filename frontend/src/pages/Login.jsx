@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Eye, EyeOff, KeyRound, LogIn, Mail, Sparkles, X } from 'lucide-react';
@@ -15,8 +15,10 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import useKeystroke from '../hooks/useKeystroke';
+import { primeSirenAudioContext } from '../hooks/useSiren';
 import { authApi } from '../services/authApi';
 import { triggerDeviceNotice, useDeviceCapability } from '../utils/device';
+import { activateLockdownFromResponse, preloadLockdownUi } from '../utils/lockdownStore';
 
 const KEYSTROKE_RETRY_CODES = new Set([
   'PATTERN_MISMATCH',
@@ -113,6 +115,23 @@ export default function Login({ initialForgot = false }) {
     return () => ro.disconnect();
   }, [effectiveGateway, reduced, supportsKeystroke]);
 
+  // Preload lazy LockdownScreen + Web Audio siren modules once Login mounts for <100ms reveal
+  useEffect(() => {
+    void preloadLockdownUi();
+  }, []);
+
+  // Reset form cleanly when returning from cleared/expired lockdown
+  useEffect(() => {
+    const onResetForms = () => {
+      setIdentifier('');
+      setPassword('');
+      setConsecutivePatternFailures(0);
+      keystroke.resetKeystrokes();
+    };
+    window.addEventListener('mfbas:lockdown-reset-forms', onResetForms);
+    return () => window.removeEventListener('mfbas:lockdown-reset-forms', onResetForms);
+  }, [keystroke]);
+
   const handleIdentifierChange = (val) => {
     setIdentifier(val);
     if (consecutivePatternFailures > 0) {
@@ -127,6 +146,9 @@ export default function Login({ initialForgot = false }) {
       setGateway('otp_zen');
       return;
     }
+
+    // Unlock audio inside click gesture before awaiting login API so siren plays immediately on 423
+    primeSirenAudioContext();
 
     const snap = await keystroke.getSnapshot();
 
@@ -152,6 +174,14 @@ export default function Login({ initialForgot = false }) {
       navigate(redirectTo, { replace: true });
     } catch (err) {
       setSubmitting(false);
+
+      // 423 ACCOUNT_LOCKDOWN: open horror lockdown overlay cleanly instead of a toast
+      if (err.status === 423 || err.code === 'ACCOUNT_LOCKDOWN') {
+        keystroke.resetKeystrokes();
+        activateLockdownFromResponse(err);
+        return;
+      }
+
       setKeystrokeShake((c) => c + 1);
       const friendlyMsg = err.message || FRIENDLY_FALLBACKS[err.code] || 'Verification failed.';
       showToast(friendlyMsg, 'error');

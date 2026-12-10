@@ -173,5 +173,46 @@ alter table public.otp_codes
 
 notify pgrst, 'reload schema';
 
+-- ============================================================================
+-- 10. Server-Authoritative Security Lockdowns & Single-Use Decision Tokens
+-- ============================================================================
+
+create table if not exists public.lockdowns (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  gateway text not null check (gateway in ('keystroke', 'otp_zen')),
+  started_at timestamptz not null default now(),
+  locked_until timestamptz not null,
+  status text not null check (status in ('active', 'cleared_by_user', 'extended', 'expired')),
+  decided_by text check (decided_by in ('its_me', 'not_me')),
+  ip text,
+  device_class text
+);
+
+create index if not exists idx_lockdowns_user_status
+  on public.lockdowns (user_id, status);
+
+alter table public.lockdowns enable row level security;
+-- lockdowns: NO client policies (backend service_role only)
+grant all privileges on table public.lockdowns to service_role;
+
+create table if not exists public.lockdown_tokens (
+  id uuid primary key default gen_random_uuid(),
+  lockdown_id uuid not null references public.lockdowns(id) on delete cascade,
+  action text not null check (action in ('its_me', 'not_me')),
+  token_hash text not null unique,
+  expires_at timestamptz not null,
+  used_at timestamptz
+);
+
+create index if not exists idx_lockdown_tokens_lockdown
+  on public.lockdown_tokens (lockdown_id);
+
+alter table public.lockdown_tokens enable row level security;
+-- lockdown_tokens: NO client policies (backend service_role only)
+grant all privileges on table public.lockdown_tokens to service_role;
+
+notify pgrst, 'reload schema';
+
 -- Scheduled / periodic cleanup of expired OTP codes older than 1 day:
 -- delete from public.otp_codes where expires_at < now() - interval '1 day';

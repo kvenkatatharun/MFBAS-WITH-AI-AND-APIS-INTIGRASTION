@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { authApi, setCsrfToken } from '../services/authApi';
 import { supabase } from '../services/supabaseClient';
+import { activateLockdownFromResponse } from '../utils/lockdownStore';
 
 const AuthContext = createContext(null);
 const AVATAR_CACHE_TTL_MS = 255_000; // Proactive auto-refresh at 4m15s (before 5m expiry)
@@ -29,6 +30,12 @@ export function AuthProvider({ children }) {
   const refreshAuth = useCallback(async () => {
     try {
       const res = await authApi.session();
+      if (!res.authenticated && res.lockdown?.active) {
+        setUser(null);
+        setCsrfToken('');
+        activateLockdownFromResponse(res.lockdown);
+        return null;
+      }
       setExitingAuth(false);
       setUser(res.authenticated ? res.user || null : null);
       if (res.csrfToken) setCsrfToken(res.csrfToken);
@@ -46,6 +53,12 @@ export function AuthProvider({ children }) {
     authApi
       .session({ signal: controller.signal })
       .then((res) => {
+        if (!res.authenticated && res.lockdown?.active) {
+          setUser(null);
+          setCsrfToken('');
+          activateLockdownFromResponse(res.lockdown);
+          return;
+        }
         setUser(res.authenticated ? res.user || null : null);
         if (res.csrfToken) setCsrfToken(res.csrfToken);
       })
