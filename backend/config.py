@@ -75,6 +75,17 @@ class Config:
     LOCKDOWN_EXTENDED_SECONDS: int = 300   # Extended duration when user taps NO, NOT ME (5 minutes)
     LOCKDOWN_EMAIL_TOKEN_TTL: int = 900    # Single-use email decision token lifetime (15 minutes)
 
+    # Multi-Account / Sub-Account Policy (Main can manage up to MAX_SUB_ACCOUNTS children)
+    MAX_SUB_ACCOUNTS: int = int(os.getenv("MAX_SUB_ACCOUNTS", "2"))
+    # Strict role inheritance: sub accounts strictly inherit their primary account's role (ADMIN->ADMIN, USER->USER)
+    ENFORCE_SAME_ROLE_FOR_SUB: bool = os.getenv("ENFORCE_SAME_ROLE_FOR_SUB", "1") == "1"
+    # Security note: when ENFORCE_SAME_ROLE_FOR_SUB is False and this is True, a USER main could
+    # create an ADMIN sub account (privilege escalation risk). Default False safely prevents escalation.
+    ALLOW_SUB_ROLE_ESCALATION: bool = os.getenv("ALLOW_SUB_ROLE_ESCALATION", "0") == "1"
+    REQUIRE_PASSWORD_CONFIRM_ON_ADD: bool = os.getenv("REQUIRE_PASSWORD_CONFIRM_ON_ADD", "0") == "1"
+    SUB_ACCOUNT_CASCADE_ON_MAIN_DELETE: bool = os.getenv("SUB_ACCOUNT_CASCADE_ON_MAIN_DELETE", "1") == "1"
+    ALLOW_MAIN_TO_REMOVE_SUB: bool = os.getenv("ALLOW_MAIN_TO_REMOVE_SUB", "1") == "1"
+
     # Enrollment & Phrase Settings
     ENROLLMENT_PHRASE: str = "The quick neon fox jumps over the secure dog."
     ENROLL_SAMPLES: int = 3              # Number of enrollment rounds (3 rounds)

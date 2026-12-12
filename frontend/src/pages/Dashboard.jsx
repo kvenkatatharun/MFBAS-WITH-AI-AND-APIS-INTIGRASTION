@@ -18,10 +18,12 @@ import {
   Sparkles,
   Trash2,
   UserCog,
-  X,
 } from 'lucide-react';
 import AnalyticsButton from '../components/AnalyticsButton'; // Opens lazy Biometric Analytics modal
 import AvatarUploader from '../components/AvatarUploader'; // Dashboard profile avatar + rings + dropzone + selfie
+import AccountsCard from '../components/accounts/AccountsCard'; // Shared main/sub ACCOUNTS panel for USER & ADMIN
+import DeleteAccountModal from '../components/accounts/DeleteAccountModal';
+import SubAccountDashboard from '../components/accounts/SubAccountDashboard';
 import GlassCard from '../components/GlassCard';
 import KeystrokePhraseBox from '../components/KeystrokePhraseBox';
 import RecentAttemptsList from '../components/RecentAttemptsList';
@@ -32,6 +34,7 @@ import {
   ENROLL_SAMPLES,
   KEYSTROKE_MATCH_THRESHOLD,
   MIN_ELIGIBLE_WPM,
+  SUB_ACCOUNT_CASCADE_ON_MAIN_DELETE,
   clearKnownTier,
   getTierByName,
   saveKnownTier,
@@ -39,6 +42,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import useKeystroke from '../hooks/useKeystroke';
+import { accountsApi } from '../services/accountsApi';
 import { authApi } from '../services/authApi';
 import { triggerDeviceNotice, useDeviceCapability } from '../utils/device';
 
@@ -60,6 +64,12 @@ const TIER_ICON_MAP = {
  * - Ordered full-cleanup Delete Account modal with retryable failure handling
  */
 export default function Dashboard() {
+  const { user } = useAuth();
+  // Keying by user.id guarantees clean state reset and summary reload on Primary <-> Sub Account switches
+  return <DashboardWorkspace key={user?.id || 'anon'} />;
+}
+
+function DashboardWorkspace() {
   const navigate = useNavigate();
   const { user, setUser, clearLocalAuth, logout } = useAuth();
   const { showToast } = useToast();
@@ -67,6 +77,7 @@ export default function Dashboard() {
 
   const [summary, setSummary] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [returningPrimary, setReturningPrimary] = useState(false);
   const summaryAbortRef = useRef(null);
 
   // 3-Round Keystroke Reset Re-Enrollment drawer
@@ -228,11 +239,27 @@ export default function Dashboard() {
     }
   };
 
+  const handleReturnPrimary = async () => {
+    if (returningPrimary) return;
+    setReturningPrimary(true);
+    summaryAbortRef.current?.abort();
+    try {
+      const res = await accountsApi.returnToPrimary();
+      if (res?.user) {
+        setUser(res.user);
+      }
+      showToast(res?.message || 'Returned to primary account.', 'success');
+    } catch (err) {
+      setReturningPrimary(false);
+      showToast(err?.message || 'Unable to return to primary account.', 'error');
+    }
+  };
+
   const handleDeleteAccount = async (event) => {
     event.preventDefault();
     setDelSubmitting(true);
     try {
-      await authApi.deleteAccount({
+      const res = await authApi.deleteAccount({
         username: delUsername.trim(),
         password: delPassword,
       });
@@ -242,8 +269,16 @@ export default function Dashboard() {
         clearKnownTier([currentProfile.username, currentProfile.email]);
       }
       summaryAbortRef.current?.abort();
-      clearLocalAuth();
       setDelSubmitting(false);
+
+      if (res?.returnedToPrimary && res?.user) {
+        setDeleteOpen(false);
+        setUser(res.user);
+        showToast(res.message || 'Sub account deleted. Returned to primary account.', 'success');
+        return;
+      }
+
+      clearLocalAuth();
       showToast('Account deleted', 'success');
       navigate('/', { replace: true });
     } catch (err) {
@@ -254,16 +289,42 @@ export default function Dashboard() {
   };
 
   const profile = summary?.profile || user;
+  const isSubAccountView = (profile?.accountType || 'main') === 'sub';
   const authMethodRaw =
     summary?.securityStatus?.authMethod || profile?.authMethod || user?.authMethod || 'keystroke';
-  const authMethodLabel = authMethodRaw === 'otp_zen' ? 'OTP ZEN' : 'Keystroke Analysis';
+  const authMethodLabel =
+    authMethodRaw === 'primary_switch'
+      ? 'Primary Switch'
+      : authMethodRaw === 'otp_zen'
+        ? 'OTP ZEN'
+        : 'Keystroke Analysis';
   const enrollmentStatus = profile?.enrollmentStatus || 'full';
   const isOtpOnlyAccount = enrollmentStatus === 'otp_only' || profile?.tier === 'OTP Only';
   const tierMeta = getTierByName(profile?.tier);
   const TierIcon = TIER_ICON_MAP[tierMeta.icon] || ShieldCheck;
 
+  const handleProfilePatch = (patch) =>
+    setSummary((prev) => (prev ? { ...prev, profile: { ...prev.profile, ...patch } } : prev));
+
   return (
     <div className="space-y-6">
+      {isSubAccountView ? (
+        <SubAccountDashboard
+          profile={profile}
+          summary={summary}
+          loading={loading}
+          authMethodLabel={authMethodLabel}
+          returningPrimary={returningPrimary}
+          deletingAttempts={deletingAttempts}
+          onReturnPrimary={handleReturnPrimary}
+          onLogout={handleLogout}
+          onOpenEditProfile={() => setEditProfileOpen(true)}
+          onAvatarChanged={handleProfilePatch}
+          onDeleteAttempts={handleDeleteAttempts}
+          onOpenDeleteAccount={() => setDeleteOpen(true)}
+        />
+      ) : (
+        <>
       {/* Header Welcome Card (contain: layout style prevents contain:paint from clipping Change photo menu) */}
       <GlassCard
         variant="strong"
@@ -437,8 +498,11 @@ export default function Dashboard() {
         </GlassCard>
       </div>
 
+      {/* Shared ACCOUNTS Panel (mounted identically in both USER and ADMIN Dashboards) */}
+      <AccountsCard profile={profile} initialSummary={summary?.accountsSummary} />
+
       {/* Add or Reset Keystroke Analysis (Desktop / Laptop Only) */}
-      <GlassCard className="p-5 sm:p-6">
+      <GlassCard variant="tile" hoverScale={1.02} maxTilt={4} className="p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="mb-1 flex flex-wrap items-center gap-2">
@@ -551,7 +615,7 @@ export default function Dashboard() {
       </GlassCard>
 
       {/* Danger Zone: Delete Account */}
-      <GlassCard className="border-[#C4738E]/35 p-5 sm:p-6">
+      <GlassCard variant="tile" hoverScale={1.02} maxTilt={4} className="border-[#C4738E]/35 p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 font-heading text-lg font-semibold text-[#F5F3FA]">
@@ -559,8 +623,11 @@ export default function Dashboard() {
               <span>Danger Zone</span>
             </h2>
             <p className="mt-1 text-xs text-[#E8B8C8]/80">
-              Permanently deletes your keystroke template, audit logs, password resets, profile, and
-              Supabase Auth user.
+              Permanently deletes your keystroke template, audit logs, password resets, profile,
+              {SUB_ACCOUNT_CASCADE_ON_MAIN_DELETE && (profile?.accountType || 'main') !== 'sub'
+                ? ' linked sub accounts, '
+                : ' '}
+              and Supabase Auth user.
             </p>
           </div>
           <button
@@ -574,63 +641,25 @@ export default function Dashboard() {
           </button>
         </div>
       </GlassCard>
-
-      {/* Delete Account Glass Confirmation Modal */}
-      {deleteOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="del-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#07050D]/80 px-4"
-        >
-          <GlassCard variant="strong" hoverScale={1.01} maxTilt={2} className="w-full max-w-md border-[#C4738E]/45 p-6">
-            <div className="mb-3 flex items-center justify-between">
-              <h2 id="del-modal-title" className="font-heading text-lg font-bold text-[#F5F3FA]">
-                Confirm Account Deletion
-              </h2>
-              <button
-                type="button"
-                aria-label="Close delete modal"
-                onClick={() => setDeleteOpen(false)}
-                className="rounded-full p-1 text-[#B9A7E8] hover:bg-white/10"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="mb-4 text-xs text-[#E8B8C8]/90">
-              This action is irreversible. Enter your username (<strong>{profile?.username}</strong>)
-              and password to purge every database row and auth user.
-            </p>
-            <form onSubmit={handleDeleteAccount} className="space-y-3">
-              <input
-                type="text"
-                required
-                value={delUsername}
-                onChange={(e) => setDelUsername(e.target.value)}
-                placeholder="Type your username"
-                className="w-full rounded-xl border border-white/15 bg-[#07050D]/70 px-3.5 py-2.5 text-sm text-[#F5F3FA] focus:border-[#C4738E]/60 focus:outline-none"
-              />
-              <input
-                type="password"
-                required
-                value={delPassword}
-                onChange={(e) => setDelPassword(e.target.value)}
-                placeholder="Enter your password"
-                className="w-full rounded-xl border border-white/15 bg-[#07050D]/70 px-3.5 py-2.5 text-sm text-[#F5F3FA] focus:border-[#C4738E]/60 focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={delSubmitting}
-                className="glass-pill w-full border-[#C4738E]/60 bg-[#6A2B46]/80 py-2.5 font-heading text-xs font-semibold tracking-wider text-[#F5F3FA] uppercase disabled:opacity-50"
-              >
-                {delSubmitting ? 'Deleting Account...' : 'Permanently Delete Account'}
-              </button>
-            </form>
-          </GlassCard>
-        </div>
+        </>
       )}
-      {/* Lazy-Loaded Biometric Analytics Modal (unmounts rAF & canvases cleanly when closed) */}
-      {analyticsOpen && (
+
+      {/* Shared Delete Account Glass Confirmation Modal (Primary & Sub Account) */}
+      <DeleteAccountModal
+        open={deleteOpen}
+        onClose={() => setDeleteOpen(false)}
+        username={profile?.username}
+        submitting={delSubmitting}
+        delUsername={delUsername}
+        onUsernameChange={setDelUsername}
+        delPassword={delPassword}
+        onPasswordChange={setDelPassword}
+        onSubmit={handleDeleteAccount}
+        switchedFromPrimary={Boolean(profile?.switchedFromPrimary)}
+      />
+
+      {/* Lazy-Loaded Biometric Analytics Modal (Primary only, unmounts cleanly when closed) */}
+      {analyticsOpen && !isSubAccountView && (
         <Suspense fallback={null}>
           <AnalyticsWindow onClose={() => setAnalyticsOpen(false)} />
         </Suspense>
@@ -642,11 +671,7 @@ export default function Dashboard() {
           <EditProfilePanel
             profile={profile}
             enrolledWpm={summary?.enrolledWpm}
-            onProfileUpdated={(patch) =>
-              setSummary((prev) =>
-                prev ? { ...prev, profile: { ...prev.profile, ...patch } } : prev
-              )
-            }
+            onProfileUpdated={handleProfilePatch}
             onClose={() => setEditProfileOpen(false)}
           />
         </Suspense>

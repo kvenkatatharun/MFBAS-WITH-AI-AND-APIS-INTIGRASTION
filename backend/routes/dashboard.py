@@ -13,12 +13,13 @@ from pydantic import BaseModel, Field, ValidationError
 
 from config import Config, get_allowed_login_range, get_band_bounds_by_name
 from extensions import limiter
-from middleware.auth_required import auth_required, revoke_session_token
+from middleware.auth_required import auth_required, issue_session_tokens, revoke_session_token
 from routes.auth import (
     KeyEventSchema,
     SampleSchema,
     _clear_session_cookies,
     _error,
+    _set_session_cookies,
     consume_challenge_nonce,
     validate_and_enroll_samples,
 )
@@ -27,9 +28,21 @@ from services.analytics import (
     invalidate_analytics_cache,
     save_keystroke_session_async,
 )
+from services.accounts import (
+    AccountCleanupError,
+    SubAccountRuleError,
+    delete_user_full_cleanup,
+    get_parent_username,
+    is_sub_account,
+    list_sub_accounts_summary,
+    record_return_to_primary_audit,
+    serialize_session_user,
+    validate_parent_for_return,
+)
 from services.avatar import delete_avatar_object_best_effort
 from services.crypto import encode_pg_bytea, encrypt_template
-from services.device import is_keystroke_capable
+from services.device import classify_device, is_keystroke_capable
+from services.lockdown import get_active_lockdown_for_user
 from services.notify import send_account_deleted_email, send_keystroke_reset_email
 from services.supabase_client import (
     classify_supabase_error,
@@ -62,7 +75,7 @@ def summary():
     admin = get_admin_client()
 
     try:
-        # Run template and recent-attempt queries concurrently using per-thread clients
+        # Run template, recent-attempt, and sub-account slot summary queries concurrently using per-thread clients
         def _worker_admin():
             return get_admin_client() if type(admin).__module__.startswith("supabase") else admin
 
@@ -85,8 +98,12 @@ def summary():
                 .execute()
             )
         )
+        fut_acc = _SUMMARY_POOL.submit(
+            lambda: list_sub_accounts_summary(_worker_admin(), user, include_items=False)
+        )
         tpl_res = fut_tpl.result()
         attempts_res = fut_att.result()
+        accounts_summary = fut_acc.result()
     except Exception as exc:
         status, code, msg = classify_supabase_error(
             exc, default_code="DATABASE_ERROR", default_message="Unable to load dashboard summary."
@@ -108,6 +125,8 @@ def summary():
         allowed_low_val = int(allowed_low)
         allowed_high_val = None if math.isinf(allowed_high) else int(allowed_high)
 
+    switch_ctx = getattr(g, "switch_context", None)
+    acct_type = accounts_summary["accountType"]
     return (
         jsonify(
             {
@@ -127,9 +146,15 @@ def summary():
                     "bandEnd": band_end_val,
                     "allowedLow": allowed_low_val,
                     "allowedHigh": allowed_high_val,
+                    "accountType": acct_type,
+                    "parentId": user.get("parent_id"),
+                    "parentUsername": accounts_summary["parentUsername"],
+                    "switchedFromPrimary": bool(switch_ctx) and acct_type == "sub",
+                    "subSlot": int(switch_ctx["slot"]) if switch_ctx and acct_type == "sub" and switch_ctx.get("slot") else None,
                     "last_login_at": user["last_login_at"],
                     "created_at": user["created_at"],
                 },
+                "accountsSummary": accounts_summary,
                 "enrolledWpm": float(tpl.get("enrolled_wpm", 0)),
                 "templateUpdatedAt": tpl.get("updated_at"),
                 "recentAttempts": attempts_res.data or [],
@@ -262,13 +287,62 @@ def delete_account():
     if data.username.strip() != user["username"]:
         return _error(422, "USERNAME_MISMATCH", "Entered username does not match your account.")
 
-    if not verify_user_password(user["email"], data.password):
+    admin = get_admin_client()
+    switch_ctx = getattr(g, "switch_context", None)
+    return_parent = None
+    return_slot = 1
+    if switch_ctx and is_sub_account(user):
+        try:
+            return_parent, return_slot = validate_parent_for_return(admin, switch_ctx)
+        except SubAccountRuleError:
+            return_parent = None
+
+    password_valid = verify_user_password(user["email"], data.password) or (
+        return_parent is not None and verify_user_password(return_parent["email"], data.password)
+    )
+    if not password_valid:
         return _error(401, "INVALID_CREDENTIALS", "Password verification failed.")
 
-    admin = get_admin_client()
     user_id = user["id"]
+    client_ip = request.remote_addr or ""
 
-    # Remove avatar object from private Storage FIRST, then cascade/delete DB rows and Auth user
+    # When cascade is enabled and deleting a MAIN account, remove linked sub accounts first cleanly
+    if Config.SUB_ACCOUNT_CASCADE_ON_MAIN_DELETE and not is_sub_account(user):
+        try:
+            children = (
+                admin.table("profiles")
+                .select("id,username,email,role,avatar_path,parent_id,account_type")
+                .eq("parent_id", user_id)
+                .execute()
+            ).data or []
+        except Exception as exc:
+            status, code, msg = classify_supabase_error(
+                exc,
+                default_code="DELETE_FAILED",
+                default_message="Failed to query linked sub accounts prior to account deletion.",
+            )
+            return _error(status, code, msg)
+
+        for child in children:
+            try:
+                delete_user_full_cleanup(
+                    admin,
+                    child,
+                    notify_sub_main_username=user["username"],
+                    ip=client_ip,
+                )
+            except AccountCleanupError as clean_err:
+                current_app.logger.error(
+                    f"cascade_sub_delete_failed step={clean_err.step_name}"
+                )
+                status, code, msg = classify_supabase_error(
+                    clean_err.cause,
+                    default_code="DELETE_FAILED",
+                    default_message=f"Deletion failed while removing sub account at {clean_err.step_name}. Please retry.",
+                )
+                return _error(status, code, msg)
+
+    # Remove avatar object from private Storage FIRST, then cascade/delete main DB rows and Auth user
     delete_avatar_object_best_effort(admin, user_id, user.get("avatar_path"))
 
     cleanup_steps = (
@@ -298,7 +372,34 @@ def delete_account():
     invalidate_analytics_cache(user_id)
     # Non-blocking background account-deleted confirmation
     send_account_deleted_email(user, {"ip": request.remote_addr or ""})
-    resp = make_response(jsonify({"message": "Account deleted"}), 200)
+
+    # If the deleted sub account was opened via primary switch, restore the primary session seamlessly
+    if return_parent and not get_active_lockdown_for_user(admin, return_parent["id"]):
+        record_return_to_primary_audit(
+            admin,
+            sub_id=None,
+            parent_id=return_parent["id"],
+            slot=return_slot,
+            ip=client_ip or "unknown",
+            device_class=classify_device(request),
+        )
+        parent_method = switch_ctx.get("parent_auth_method", "keystroke")
+        session_jwt, csrf_token = issue_session_tokens(return_parent, auth_method=parent_method)
+        resp = make_response(
+            jsonify(
+                {
+                    "message": f"Sub account {user['username']} deleted. Returned to {return_parent['username']}.",
+                    "returnedToPrimary": True,
+                    "csrfToken": csrf_token,
+                    "user": serialize_session_user(return_parent, auth_method=parent_method),
+                }
+            ),
+            200,
+        )
+        _set_session_cookies(resp, session_jwt, csrf_token)
+        return resp
+
+    resp = make_response(jsonify({"message": "Account deleted", "returnedToPrimary": False}), 200)
     _clear_session_cookies(resp)
     return resp
 

@@ -15,6 +15,7 @@ from werkzeug.exceptions import HTTPException
 
 from config import Config
 from extensions import limiter
+from routes.accounts import accounts_bp
 from routes.analytics import analytics_bp
 from routes.auth import auth_bp
 from routes.dashboard import dashboard_bp
@@ -74,6 +75,7 @@ def create_app() -> Flask:
     app.register_blueprint(profile_bp)
     app.register_blueprint(analytics_bp)
     app.register_blueprint(lockdown_bp)
+    app.register_blueprint(accounts_bp)
 
     @app.after_request
     def apply_security_headers(response):

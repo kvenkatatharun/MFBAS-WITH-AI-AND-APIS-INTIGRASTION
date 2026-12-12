@@ -8,7 +8,7 @@ import { memo } from 'react';
 const GlassCard = memo(function GlassCard({
   children,
   className = '',
-  variant = 'default', // 'default' | 'strong'
+  variant = 'default', // 'default' | 'strong' | 'tile'
   as = 'div',
   interactive = true,
   hoverScale = 1.04,
@@ -16,7 +16,12 @@ const GlassCard = memo(function GlassCard({
   cursorLabel = 'View',
   ...rest
 }) {
-  const variantClass = variant === 'strong' ? 'glass glass-strong' : 'glass';
+  const variantClass =
+    variant === 'strong'
+      ? 'glass glass-strong'
+      : variant === 'tile'
+        ? 'glass-tile'
+        : 'glass';
   const Component = as;
 
   return (

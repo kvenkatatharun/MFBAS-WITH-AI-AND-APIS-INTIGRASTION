@@ -67,15 +67,35 @@ def is_jti_revoked(jti: str | None) -> bool:
         return True
 
 
-def issue_session_tokens(user_profile: dict, auth_method: str = "keystroke") -> tuple[str, str]:
+def _extract_switch_context(claims: dict) -> dict | None:
+    """Extracts verified primary-switch return metadata embedded inside a signed sub-account JWT."""
+    parent_id = claims.get("swp")
+    if not parent_id:
+        return None
+    return {
+        "parent_id": str(parent_id),
+        "parent_username": str(claims.get("swu") or ""),
+        "slot": int(claims.get("sws") or 1),
+        "parent_auth_method": "otp_zen" if claims.get("swm") == "otp_zen" else "keystroke",
+        "parent_session_version": int(claims.get("swv", 1)),
+    }
+
+
+def issue_session_tokens(
+    user_profile: dict,
+    auth_method: str = "keystroke",
+    switch_context: dict | None = None,
+) -> tuple[str, str]:
     """Creates signed JWT session cookie value + matching CSRF double-submit token."""
     if not Config.JWT_SECRET:
         raise RuntimeError("JWT_SECRET is not configured.")
 
     now = int(time.time())
     csrf_token = secrets.token_urlsafe(32)
-    normalized_method = "otp_zen" if auth_method == "otp_zen" else "keystroke"
-    payload = {
+    normalized_method = (
+        auth_method if auth_method in ("otp_zen", "primary_switch") else "keystroke"
+    )
+    payload: dict[str, object] = {
         "sub": user_profile["id"],
         "username": user_profile["username"],
         "role": user_profile["role"],
@@ -86,6 +106,14 @@ def issue_session_tokens(user_profile: dict, auth_method: str = "keystroke") -> 
         "iat": now,
         "exp": now + Config.SESSION_TTL_SECONDS,
     }
+    if switch_context and switch_context.get("parent_id"):
+        payload["swp"] = str(switch_context["parent_id"])
+        payload["swu"] = str(switch_context.get("parent_username") or "")
+        payload["sws"] = int(switch_context.get("slot") or 1)
+        payload["swm"] = (
+            "otp_zen" if switch_context.get("parent_auth_method") == "otp_zen" else "keystroke"
+        )
+        payload["swv"] = int(switch_context.get("parent_session_version", 1))
     session_jwt = jwt.encode(payload, Config.JWT_SECRET, algorithm="HS256")
     return session_jwt, csrf_token
 
@@ -94,7 +122,9 @@ def _resolve_session(require_csrf: bool = False):
     """
     Shared JWT cookie + JTI revocation + DB profile validator.
     Returns (ok, profile, csrf_token, auth_method, err_tuple) where err_tuple is (status, code, message).
+    Also binds g.switch_context cleanly when operating inside a primary-switched sub session.
     """
+    g.switch_context = None
     raw_jwt = request.cookies.get(Config.SESSION_COOKIE_NAME)
     if not raw_jwt:
         return False, None, "", "keystroke", (401, "UNAUTHORIZED", "Authentication required.")
@@ -119,7 +149,7 @@ def _resolve_session(require_csrf: bool = False):
         res = (
             admin.table("profiles")
             .select(
-                "id,username,display_name,bio,email,role,tier,tier_locked,enrollment_status,avatar_path,avatar_updated_at,session_version,last_login_at,created_at"
+                "id,username,display_name,bio,email,role,tier,tier_locked,enrollment_status,avatar_path,avatar_updated_at,account_type,parent_id,session_version,last_login_at,created_at"
             )
             .eq("id", claims["sub"])
             .limit(1)
@@ -136,7 +166,21 @@ def _resolve_session(require_csrf: bool = False):
         return False, None, "", "keystroke", (401, "UNAUTHORIZED", "Session no longer valid.")
 
     profile = rows[0]
-    auth_method = "otp_zen" if claims.get("am") == "otp_zen" else "keystroke"
+    raw_am = claims.get("am")
+    auth_method = raw_am if raw_am in ("otp_zen", "primary_switch") else "keystroke"
+    raw_sw = _extract_switch_context(claims)
+    # Bind switch return context ONLY when target profile is an actual child sub account of that parent
+    if (
+        raw_sw
+        and str(profile.get("account_type") or "main").lower() == "sub"
+        and str(profile.get("parent_id") or "") == raw_sw["parent_id"]
+    ):
+        g.switch_context = raw_sw
+    else:
+        g.switch_context = None
+        if auth_method == "primary_switch":
+            auth_method = "otp_zen"
+
     # Check active lockdown BEFORE session_version so stale Dashboard tabs trigger 423 red screen immediately
     active_lock = get_active_lockdown_for_user(admin, profile.get("id"))
     if active_lock:

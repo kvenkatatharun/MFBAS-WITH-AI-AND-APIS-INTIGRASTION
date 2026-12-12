@@ -13,13 +13,14 @@ import logging
 import math
 import time
 
-from flask import Blueprint, current_app, g, jsonify, make_response, request
+from flask import Blueprint, current_app, g, has_request_context, jsonify, make_response, request
 from pydantic import BaseModel, Field, ValidationError
 
 from config import Config, get_band_bounds_by_name
 from extensions import limiter
 from middleware.auth_required import auth_required, issue_session_tokens
 from routes.auth import EMAIL_RE, USERNAME_RE, _client_ip, _error, _set_session_cookies
+from services.accounts import get_parent_username, is_sub_account
 from services.avatar import (
     MAX_RAW_UPLOAD_BYTES,
     SIGNED_URL_TTL_SECONDS,
@@ -100,6 +101,10 @@ def _serialize_user_profile(row: dict, auth_method: str = "keystroke") -> dict:
         band_start_val = int(bs)
         band_end_val = None if math.isinf(be) else int(be)
 
+    acct_type = "sub" if is_sub_account(row) else "main"
+    parent_username = get_parent_username(get_admin_client(), row) if acct_type == "sub" else None
+    switch_ctx = getattr(g, "switch_context", None) if has_request_context() else None
+
     return {
         "id": row["id"],
         "username": row["username"],
@@ -110,6 +115,11 @@ def _serialize_user_profile(row: dict, auth_method: str = "keystroke") -> dict:
         "tier": tier_name,
         "tier_locked": row.get("tier_locked", True),
         "enrollmentStatus": enrollment_status,
+        "accountType": acct_type,
+        "parentId": row.get("parent_id"),
+        "parentUsername": parent_username,
+        "switchedFromPrimary": bool(switch_ctx) and acct_type == "sub",
+        "subSlot": int(switch_ctx["slot"]) if switch_ctx and acct_type == "sub" and switch_ctx.get("slot") else None,
         "avatarPath": row.get("avatar_path"),
         "avatarUpdatedAt": row.get("avatar_updated_at"),
         "bandStart": band_start_val,
@@ -353,7 +363,11 @@ def update_profile():
         "profile": serialized,
     }
     if "username" in patch:
-        session_jwt, csrf_token = issue_session_tokens(updated, auth_method=auth_method)
+        session_jwt, csrf_token = issue_session_tokens(
+            updated,
+            auth_method=auth_method,
+            switch_context=getattr(g, "switch_context", None),
+        )
         resp_payload["csrfToken"] = csrf_token
         resp = make_response(jsonify(resp_payload), 200)
         _set_session_cookies(resp, session_jwt, csrf_token)
@@ -405,7 +419,11 @@ def change_password():
 
     updated_user = {**user, "session_version": next_sv}
     auth_method = getattr(g, "auth_method", "keystroke")
-    session_jwt, csrf_token = issue_session_tokens(updated_user, auth_method=auth_method)
+    session_jwt, csrf_token = issue_session_tokens(
+        updated_user,
+        auth_method=auth_method,
+        switch_context=getattr(g, "switch_context", None),
+    )
 
     send_password_changed_email(
         updated_user,

@@ -24,6 +24,7 @@ from routes.auth import (
     _record_attempt,
     _set_session_cookies,
 )
+from services.accounts import get_parent_username, is_sub_account
 from services.analytics import invalidate_analytics_cache
 from services.device import classify_device, format_attempt_reason
 from services.lockdown import (
@@ -89,7 +90,7 @@ def _resolve_profile(admin, identifier: str):
     """Fetches profile + email + enrollment_status + avatar_path + edit metadata in a single round trip."""
     ident = identifier.strip()
     query = admin.table("profiles").select(
-        "id,username,display_name,bio,email,role,tier,tier_locked,enrollment_status,avatar_path,avatar_updated_at,session_version,last_login_at,created_at"
+        "id,username,display_name,bio,email,role,tier,tier_locked,enrollment_status,avatar_path,avatar_updated_at,account_type,parent_id,session_version,last_login_at,created_at"
     )
     if "@" in ident:
         res = query.eq("email", ident.lower()).limit(1).execute()
@@ -766,6 +767,9 @@ def otp_verify():
     invalidate_analytics_cache(user_id)
     session_jwt, csrf_token = issue_session_tokens(profile, auth_method="otp_zen")
 
+    acct_type = "sub" if is_sub_account(profile) else "main"
+    parent_username = get_parent_username(admin, profile) if acct_type == "sub" else None
+
     resp = make_response(
         jsonify(
             {
@@ -781,6 +785,11 @@ def otp_verify():
                     "tier": profile["tier"],
                     "tier_locked": profile["tier_locked"],
                     "enrollmentStatus": enrollment_status,
+                    "accountType": acct_type,
+                    "parentId": profile.get("parent_id"),
+                    "parentUsername": parent_username,
+                    "switchedFromPrimary": False,
+                    "subSlot": None,
                     "avatarPath": profile.get("avatar_path"),
                     "avatarUpdatedAt": profile.get("avatar_updated_at"),
                     "enrolledWpm": round(enrolled_wpm_val, 1),

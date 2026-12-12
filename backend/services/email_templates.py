@@ -728,3 +728,123 @@ def build_lockdown_email(user: dict, ctx: dict | None = None) -> tuple[str, str,
         ]
     )
     return subject, html_body, text_body
+
+
+def build_sub_account_created_email(
+    sub_user: dict, main_user: dict, ctx: dict | None = None
+) -> tuple[str, str, str]:
+    """
+    Purple MFBAS template sent to a newly created sub account email:
+    - States creator main username and OTP ZEN sign-in guidance
+    - Includes 'I did not expect this' button linking to the forgot-password flow
+    - Never includes passwords, tokens, or secret keys
+    """
+    info = ctx or {}
+    sub_username = str(sub_user.get("username") or "User")
+    sub_role = str(sub_user.get("role") or "USER")
+    main_username = str(main_user.get("username") or "Main Account")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    forgot_url = f"{Config.FRONTEND_URL}/auth/login?forgot=1"
+
+    subject = "A MFBAS account was created for you"
+    blocks = [
+        {"type": "heading", "text": f"Hi {sub_username}, your MFBAS sub account is ready"},
+        {
+            "type": "paragraph",
+            "text": (
+                f"Created by {main_username}. Sign in with your email, password and OTP ZEN. "
+                "Add your Keystroke profile later from a desktop or laptop."
+            ),
+        },
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Sub Account", sub_username),
+                ("Role", sub_role),
+                ("Linked Main Account", main_username),
+                ("Sign-In Mode", "Email + Password + OTP ZEN"),
+                ("Created At", timestamp_str),
+                ("Request IP", str(info.get("ip") or "Unknown")),
+            ],
+        },
+        {
+            "type": "security_note",
+            "text": "I did not expect this? Secure your email access or reset the password right away.",
+        },
+        {"type": "button", "text": "I did not expect this", "url": forgot_url},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=True, show_dashboard_button=True)
+    return subject, html_body, text_body
+
+
+def build_sub_account_added_notice_email(
+    main_user: dict, sub_user: dict, ctx: dict | None = None
+) -> tuple[str, str, str]:
+    """Notification sent to the MAIN account email whenever a linked sub account is added."""
+    info = ctx or {}
+    main_username = str(main_user.get("username") or "User")
+    sub_username = str(sub_user.get("username") or "Sub Account")
+    sub_role = str(sub_user.get("role") or "USER")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    browser_os = parse_user_agent(info.get("user_agent"))
+    device_cls = info.get("device_class") or classify_device_from_headers(info.get("user_agent"), hint=None)
+    device_browser = f"{device_display_label(device_cls)} - {browser_os}"
+
+    subject = f"A sub account {sub_username} was added"
+    blocks = [
+        {"type": "heading", "text": f"A sub account {sub_username} was added"},
+        {
+            "type": "paragraph",
+            "text": f"Hi {main_username}, a new sub account ({sub_username}) is now linked to your MFBAS main account.",
+        },
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Sub Account Username", sub_username),
+                ("Assigned Role", sub_role),
+                ("Auth Method", "OTP ZEN (Keystroke pending desktop)"),
+                ("Added At", timestamp_str),
+                ("Device & Browser", device_browser),
+                ("IP Address", str(info.get("ip") or "Unknown")),
+            ],
+        },
+        {
+            "type": "security_note",
+            "text": "Wasn't you? Open Dashboard Accounts to remove this sub account and reset your password.",
+        },
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=False, show_dashboard_button=True)
+    return subject, html_body, text_body
+
+
+def build_sub_account_deleted_notice_email(
+    sub_user: dict, main_username: str, ctx: dict | None = None
+) -> tuple[str, str, str]:
+    """Notice sent to a sub account before removal (either direct remove or main cascade delete)."""
+    info = ctx or {}
+    sub_username = str(sub_user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+
+    subject = f"MFBAS sub account removed: {sub_username}"
+    blocks = [
+        {"type": "heading", "text": f"Sub account {sub_username} removed"},
+        {
+            "type": "paragraph",
+            "text": (
+                f"Your MFBAS sub account linked to {main_username} has been permanently deleted "
+                "along with its biometric templates, avatar, OTP codes, and login history."
+            ),
+        },
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Sub Account", sub_username),
+                ("Main Account", str(main_username or "Main Account")),
+                ("Removed At", timestamp_str),
+                ("IP Address", str(info.get("ip") or "Unknown")),
+            ],
+        },
+        {"type": "security_note", "text": "If this deletion was unexpected, contact your account administrator."},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=False, show_dashboard_button=False)
+    return subject, html_body, text_body

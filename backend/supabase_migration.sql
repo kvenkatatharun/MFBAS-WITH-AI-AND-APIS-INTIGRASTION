@@ -216,3 +216,104 @@ notify pgrst, 'reload schema';
 
 -- Scheduled / periodic cleanup of expired OTP codes older than 1 day:
 -- delete from public.otp_codes where expires_at < now() - interval '1 day';
+
+-- ============================================================================
+-- 11. Hierarchical Multi-Account / Sub-Account Columns, Row-Locked Trigger & RLS
+-- ============================================================================
+
+alter table public.profiles
+  add column if not exists parent_id uuid references public.profiles(id) on delete cascade;
+
+alter table public.profiles
+  add column if not exists account_type text default 'main' check (account_type in ('main', 'sub'));
+
+alter table public.profiles
+  add column if not exists created_by uuid;
+
+update public.profiles
+  set account_type = 'main'
+  where account_type is null and parent_id is null;
+
+alter table public.profiles
+  drop constraint if exists chk_profiles_account_hierarchy;
+
+alter table public.profiles
+  add constraint chk_profiles_account_hierarchy
+  check (
+    (coalesce(account_type, 'main') = 'main' and parent_id is null)
+    or (account_type = 'sub' and parent_id is not null)
+  );
+
+create index if not exists idx_profiles_parent_id
+  on public.profiles (parent_id);
+
+-- Atomic database guard: locks parent row (FOR UPDATE) to prevent >2 sub accounts under concurrency
+-- and blocks nested sub-account creation even if bypassed above the API layer.
+create or replace function public.enforce_sub_account_guard()
+returns trigger
+language plpgsql
+security definer
+as $$
+declare
+  v_parent_type text;
+  v_parent_role text;
+  v_sub_count integer;
+begin
+  if coalesce(new.account_type, 'main') = 'sub' then
+    if new.parent_id is null then
+      raise exception 'SUB_ACCOUNT_PARENT_REQUIRED: Sub account must reference a parent main account.'
+        using errcode = 'P0001';
+    end if;
+
+    -- Lock the parent profile row first so parallel creates serialize strictly
+    select account_type, role
+      into v_parent_type, v_parent_role
+      from public.profiles
+      where id = new.parent_id
+      for update;
+
+    if not found then
+      raise exception 'SUB_ACCOUNT_PARENT_NOT_FOUND: Parent main account does not exist.'
+        using errcode = 'P0001';
+    end if;
+
+    if coalesce(v_parent_type, 'main') = 'sub' then
+      raise exception 'SUB_ACCOUNT_NESTING_FORBIDDEN: A sub account cannot create nested sub accounts.'
+        using errcode = 'P0001';
+    end if;
+
+    if new.role <> v_parent_role then
+      raise exception 'SUB_ROLE_MISMATCH: Sub account role must match primary account role (%).', v_parent_role
+        using errcode = 'P0001';
+    end if;
+
+    select count(*)::integer
+      into v_sub_count
+      from public.profiles
+      where parent_id = new.parent_id;
+
+    if v_sub_count >= 2 then
+      raise exception 'SUB_ACCOUNT_LIMIT_REACHED: You already have 2 sub accounts.'
+        using errcode = 'P0001';
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_profiles_sub_account_guard on public.profiles;
+create trigger trg_profiles_sub_account_guard
+  before insert on public.profiles
+  for each row
+  execute function public.enforce_sub_account_guard();
+
+-- RLS: Users can read ONLY their own row and their own linked sub accounts (no client writes)
+drop policy if exists "profiles_select_own" on public.profiles;
+create policy "profiles_select_own"
+  on public.profiles
+  for select
+  to authenticated
+  using (auth.uid() = id or auth.uid() = parent_id);
+
+notify pgrst, 'reload schema';

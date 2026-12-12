@@ -47,6 +47,7 @@ export default function AvatarRings({
 
   const paused = !inViewport || !tabVisible;
   const isSelfie = mode === 'selfie';
+  const isCompact = mode === 'compact';
 
   const statusClasses = [
     'mfbas-rings-host',
@@ -60,13 +61,17 @@ export default function AvatarRings({
 
   const scales = isSelfie
     ? { inner: '112%', middle: '122%', outer: '132%' }
-    : { inner: '125%', middle: '145%', outer: '165%' };
+    : isCompact
+      ? { inner: '122%', middle: '140%', outer: '158%' }
+      : { inner: '125%', middle: '145%', outer: '165%' };
 
   const coreStyle = isSelfie
     ? { width: 'clamp(160px, 36vw, 204px)', height: 'clamp(160px, 36vw, 204px)' }
-    : { width: 'clamp(96px, 9vw, 128px)', height: 'clamp(96px, 9vw, 128px)' };
+    : isCompact
+      ? { width: '50px', height: '50px' }
+      : { width: 'clamp(96px, 9vw, 128px)', height: 'clamp(96px, 9vw, 128px)' };
 
-  const outerWrapperPadding = isSelfie ? 'p-7 sm:p-8' : 'p-7 sm:p-9';
+  const outerWrapperPadding = isSelfie ? 'p-7 sm:p-8' : isCompact ? 'p-4' : 'p-7 sm:p-9';
 
   return (
     <div

@@ -133,11 +133,33 @@ def classify_supabase_error(exc: Exception, default_code: str = "DATABASE_ERROR"
             "Supabase tables are missing. Run backend/supabase_migration.sql in your Supabase SQL Editor first.",
         )
 
-    if any(col in err_str for col in ("42703", "enrollment_status", "avatar_path", "display_name", "avatar_updated_at", "target_email")):
+    if "SUB_ACCOUNT_LIMIT_REACHED" in err_str:
+        return (409, "SUB_ACCOUNT_LIMIT", "You already have 2 sub accounts.")
+
+    if "SUB_ACCOUNT_NESTING_FORBIDDEN" in err_str:
+        return (403, "SUB_ACCOUNT_CANNOT_ADD", "Sub accounts cannot create nested sub accounts.")
+
+    if "SUB_ROLE_MISMATCH" in err_str:
+        return (403, "SUB_ROLE_MISMATCH", "Sub accounts must match your primary account role.")
+
+    if any(
+        col in err_str
+        for col in (
+            "42703",
+            "enrollment_status",
+            "avatar_path",
+            "display_name",
+            "avatar_updated_at",
+            "target_email",
+            "parent_id",
+            "account_type",
+            "created_by",
+        )
+    ):
         return (
             503,
             "SCHEMA_NOT_READY",
-            "Required profile/OTP columns are missing. Run the updated backend/supabase_migration.sql in your Supabase SQL Editor.",
+            "Required profile/sub-account columns are missing. Run the updated backend/supabase_migration.sql in your Supabase SQL Editor.",
         )
 
     if "42501" in err_str or "permission denied for table" in err_str:

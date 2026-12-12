@@ -32,6 +32,7 @@ from middleware.auth_required import (
     resolve_optional_session_with_lockdown,
     revoke_session_token,
 )
+from services.accounts import get_parent_username, is_sub_account, serialize_session_user
 from services.analytics import save_keystroke_session_async
 from services.crypto import (
     create_signed_challenge,
@@ -658,7 +659,7 @@ def login():
 
     try:
         query = admin.table("profiles").select(
-            "id,username,email,role,tier,tier_locked,enrollment_status,avatar_path,session_version,last_login_at,created_at"
+            "id,username,email,role,tier,tier_locked,enrollment_status,avatar_path,account_type,parent_id,session_version,last_login_at,created_at"
         )
         if "@" in identifier:
             res = query.eq("email", identifier.lower()).limit(1).execute()
@@ -907,6 +908,9 @@ def login():
     session_jwt, csrf_token = issue_session_tokens(profile)
     enrolled_wpm_val = float(tpl_row.get("enrolled_wpm") or template.get("enrolled_wpm") or server_wpm)
 
+    acct_type = "sub" if is_sub_account(profile) else "main"
+    parent_username = get_parent_username(admin, profile) if acct_type == "sub" else None
+
     resp = make_response(
         jsonify(
             {
@@ -923,6 +927,11 @@ def login():
                     "tier": profile["tier"],
                     "tier_locked": profile["tier_locked"],
                     "enrollmentStatus": profile.get("enrollment_status") or "full",
+                    "accountType": acct_type,
+                    "parentId": profile.get("parent_id"),
+                    "parentUsername": parent_username,
+                    "switchedFromPrimary": False,
+                    "subSlot": None,
                     "avatarPath": profile.get("avatar_path"),
                     "avatarUpdatedAt": profile.get("avatar_updated_at"),
                     "enrolledWpm": round(enrolled_wpm_val, 1),
@@ -957,34 +966,19 @@ def logout():
 @auth_required(require_csrf=False)
 def me():
     user = g.current_user
-    enrollment_status = user.get("enrollment_status") or "full"
-    if enrollment_status == "otp_only" or user.get("tier") == "OTP Only":
-        band_start_val, band_end_val = None, None
-    else:
-        band_start, band_end = get_band_bounds_by_name(user["tier"])
-        band_start_val = int(band_start)
-        band_end_val = None if math.isinf(band_end) else int(band_end)
+    acct_type = "sub" if is_sub_account(user) else "main"
+    parent_username = get_parent_username(get_admin_client(), user) if acct_type == "sub" else None
+    switch_ctx = getattr(g, "switch_context", None)
     return (
         jsonify(
             {
                 "csrfToken": g.csrf_token,
-                "user": {
-                    "id": user["id"],
-                    "username": user["username"],
-                    "displayName": user.get("display_name") or "",
-                    "bio": user.get("bio") or "",
-                    "email": user["email"],
-                    "role": user["role"],
-                    "tier": user["tier"],
-                    "tier_locked": user["tier_locked"],
-                    "enrollmentStatus": enrollment_status,
-                    "avatarPath": user.get("avatar_path"),
-                    "avatarUpdatedAt": user.get("avatar_updated_at"),
-                    "bandStart": band_start_val,
-                    "bandEnd": band_end_val,
-                    "last_login_at": user["last_login_at"],
-                    "authMethod": getattr(g, "auth_method", "keystroke"),
-                },
+                "user": serialize_session_user(
+                    user,
+                    auth_method=getattr(g, "auth_method", "keystroke"),
+                    switch_context=switch_ctx,
+                    parent_username=parent_username,
+                ),
             }
         ),
         200,
@@ -1009,36 +1003,21 @@ def session_state():
                 set_lockdown_cookie(resp, active_lock["lockdown_id"], active_lock["locked_until"])
         return resp
 
-    enrollment_status = user.get("enrollment_status") or "full"
-    if enrollment_status == "otp_only" or user.get("tier") == "OTP Only":
-        band_start_val, band_end_val = None, None
-    else:
-        band_start, band_end = get_band_bounds_by_name(user["tier"])
-        band_start_val = int(band_start)
-        band_end_val = None if math.isinf(band_end) else int(band_end)
+    acct_type = "sub" if is_sub_account(user) else "main"
+    parent_username = get_parent_username(get_admin_client(), user) if acct_type == "sub" else None
+    switch_ctx = getattr(g, "switch_context", None)
 
     return (
         jsonify(
             {
                 "authenticated": True,
                 "csrfToken": csrf_token,
-                "user": {
-                    "id": user["id"],
-                    "username": user["username"],
-                    "displayName": user.get("display_name") or "",
-                    "bio": user.get("bio") or "",
-                    "email": user["email"],
-                    "role": user["role"],
-                    "tier": user["tier"],
-                    "tier_locked": user["tier_locked"],
-                    "enrollmentStatus": enrollment_status,
-                    "avatarPath": user.get("avatar_path"),
-                    "avatarUpdatedAt": user.get("avatar_updated_at"),
-                    "bandStart": band_start_val,
-                    "bandEnd": band_end_val,
-                    "last_login_at": user["last_login_at"],
-                    "authMethod": auth_method,
-                },
+                "user": serialize_session_user(
+                    user,
+                    auth_method=auth_method,
+                    switch_context=switch_ctx,
+                    parent_username=parent_username,
+                ),
             }
         ),
         200,

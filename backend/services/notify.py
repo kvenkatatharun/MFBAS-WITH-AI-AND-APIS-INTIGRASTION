@@ -22,6 +22,9 @@ from services.email_templates import (
     build_password_changed_email,
     build_profile_updated_email,
     build_register_email,
+    build_sub_account_added_notice_email,
+    build_sub_account_created_email,
+    build_sub_account_deleted_notice_email,
 )
 from services.mailer import is_mail_configured, send_email, warm_mail_transport
 
@@ -279,3 +282,36 @@ def send_lockdown_email(user: dict, ctx: dict | None = None) -> bool:
         return False
     subject, html_body, text_body = build_lockdown_email(user, ctx)
     return _enqueue("security_lockdown", recipient, subject, html_body, text_body)
+
+
+def send_sub_account_created_email(
+    sub_user: dict, main_user: dict, ctx: dict | None = None
+) -> bool:
+    """Dispatches onboarding security notice to newly added sub account email (non-blocking)."""
+    recipient = sub_user.get("email")
+    if not recipient or not is_mail_configured():
+        return False
+    subject, html_body, text_body = build_sub_account_created_email(dict(sub_user), dict(main_user), ctx)
+    return _enqueue("sub_account_created", recipient, subject, html_body, text_body)
+
+
+def send_sub_account_added_notice_email(
+    main_user: dict, sub_user: dict, ctx: dict | None = None
+) -> bool:
+    """Dispatches confirmation email to main account when a linked sub account is added."""
+    recipient = main_user.get("email")
+    if not recipient or not is_mail_configured():
+        return False
+    subject, html_body, text_body = build_sub_account_added_notice_email(dict(main_user), dict(sub_user), ctx)
+    return _enqueue("sub_account_added_notice", recipient, subject, html_body, text_body)
+
+
+def send_sub_account_deleted_notice_email(
+    sub_user: dict, main_username: str, ctx: dict | None = None
+) -> bool:
+    """Dispatches pre-deletion notice to sub account prior to sub removal or main cascade delete."""
+    recipient = sub_user.get("email")
+    if not recipient or not is_mail_configured():
+        return False
+    subject, html_body, text_body = build_sub_account_deleted_notice_email(dict(sub_user), main_username, ctx)
+    return _enqueue("sub_account_deleted_notice", recipient, subject, html_body, text_body)

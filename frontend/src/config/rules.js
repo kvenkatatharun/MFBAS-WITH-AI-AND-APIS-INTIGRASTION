@@ -38,6 +38,16 @@ export const SIREN_VOLUME = 0.35;
 export const SIREN_PRESET = 'wail'; // 'wail' | 'hilo'
 export const ALLOW_MUTE = false; // Continuous emergency siren cannot be paused/muted until lockdown ends
 
+// Sub-Account Management Rules (mirrored by backend/config.py)
+export const MAX_SUB_ACCOUNTS = 2;
+// Strict role inheritance: sub accounts match the primary account role (ADMIN->ADMIN, USER->USER)
+export const ENFORCE_SAME_ROLE_FOR_SUB = true;
+// Security note: only applies if ENFORCE_SAME_ROLE_FOR_SUB is false; keep false to prevent privilege escalation.
+export const ALLOW_SUB_ROLE_ESCALATION = false;
+export const REQUIRE_PASSWORD_CONFIRM_ON_ADD = false;
+export const SUB_ACCOUNT_CASCADE_ON_MAIN_DELETE = true;
+export const ALLOW_MAIN_TO_REMOVE_SUB = true;
+
 // Strict internal redirect allow-list for ?next= links from security emails (blocks open redirects)
 const ALLOWED_NEXT_PATHS = new Set(['/auth/dashboard', '/auth/login', '/auth/register']);
 
