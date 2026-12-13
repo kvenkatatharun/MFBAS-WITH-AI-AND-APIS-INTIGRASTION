@@ -7,9 +7,8 @@ import { defineConfig } from 'vite';
  * Splits React, Three.js/R3F, and GSAP/Lenis into dedicated cacheable vendor chunks.
  */
 export default defineConfig({
-  devtools: {
-    apply: 'serve',
-  },
+  // Disable optional Vite DevTools overlay/authorization prompt in dev server
+  devtools: false,
   plugins: [tailwindcss(), react()],
   build: {
     target: 'es2020',
