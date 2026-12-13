@@ -57,31 +57,40 @@ def parse_iso_utc(raw: str | None) -> datetime | None:
         return None
 
 
-def sign_lockdown_cookie(lockdown_id: str, secret: str | None = None) -> str:
+def sign_lockdown_cookie(lockdown_id: str, secret: str | None = None, kind: str = "short") -> str:
+    raw_val = f"risk:{lockdown_id}" if kind == "risk_critical" and not str(lockdown_id).startswith("risk:") else str(lockdown_id)
     key = (secret or _cookie_secret()).encode("utf-8")
-    sig = hmac.new(key, str(lockdown_id).encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{lockdown_id}.{sig}"
+    sig = hmac.new(key, raw_val.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{raw_val}.{sig}"
+
+
+def verify_lockdown_cookie_typed(raw_cookie: str | None, secret: str | None = None) -> tuple[str | None, str | None]:
+    """Returns ('risk_critical' | 'short', uuid_str) when HMAC signature matches, else (None, None)."""
+    if not raw_cookie or "." not in raw_cookie:
+        return None, None
+    payload_val, provided_sig = raw_cookie.rsplit(".", 1)
+    if not payload_val or not provided_sig:
+        return None, None
+    key = (secret or _cookie_secret()).encode("utf-8")
+    expected_sig = hmac.new(key, payload_val.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(provided_sig, expected_sig):
+        return None, None
+    if payload_val.startswith("risk:"):
+        return "risk_critical", payload_val[5:]
+    return "short", payload_val
 
 
 def verify_lockdown_cookie(raw_cookie: str | None, secret: str | None = None) -> str | None:
-    if not raw_cookie or "." not in raw_cookie:
-        return None
-    lockdown_id, provided_sig = raw_cookie.rsplit(".", 1)
-    if not lockdown_id or not provided_sig:
-        return None
-    key = (secret or _cookie_secret()).encode("utf-8")
-    expected_sig = hmac.new(key, lockdown_id.encode("utf-8"), hashlib.sha256).hexdigest()
-    if hmac.compare_digest(provided_sig, expected_sig):
-        return lockdown_id
-    return None
+    _kind, lid = verify_lockdown_cookie_typed(raw_cookie, secret=secret)
+    return lid
 
 
-def set_lockdown_cookie(resp, lockdown_id: str, locked_until_iso: str) -> None:
+def set_lockdown_cookie(resp, lockdown_id: str, locked_until_iso: str, kind: str = "short") -> None:
     """Sets signed httpOnly cookie expiring slightly after locked_until so reload sees lockdown."""
     until_dt = parse_iso_utc(locked_until_iso)
     now_dt = datetime.now(timezone.utc)
-    ttl = int((until_dt - now_dt).total_seconds()) + 60 if until_dt else Config.LOCKDOWN_EXTENDED_SECONDS
-    signed_val = sign_lockdown_cookie(lockdown_id)
+    ttl = int((until_dt - now_dt).total_seconds()) + 60 if until_dt else Config.RISK_LOCKDOWN_SECONDS
+    signed_val = sign_lockdown_cookie(lockdown_id, kind=kind)
     resp.set_cookie(
         Config.LOCKDOWN_COOKIE_NAME,
         signed_val,
@@ -216,12 +225,31 @@ def get_lockdown_by_id(admin, lockdown_id: str | None) -> dict | None:
 
 def serialize_lockdown_payload(row: dict | None) -> dict[str, Any]:
     now_iso = datetime.now(timezone.utc).isoformat()
+    if row and row.get("kind") == "risk_critical" and row.get("status") == "active":
+        return {
+            "active": True,
+            "extended": False,
+            "status": "active",
+            "decided_by": None,
+            "gateway": "risk_engine",
+            "kind": "risk_critical",
+            "can_its_me_clear": False,
+            "reason_code": row.get("reason_code") or "CRITICAL_RISK_LOCKDOWN",
+            "reason": row.get("reason") or "Critical risk score reached",
+            "locked_until": row.get("locked_until"),
+            "server_now": row.get("server_now") or now_iso,
+            "lockdown_id": row.get("id") or row.get("lockdown_id"),
+            "suggest_reset": True,
+        }
+
     if not row or row.get("status") not in ("active", "extended"):
         return {
             "active": False,
             "extended": False,
             "status": (row or {}).get("status") or "none",
             "decided_by": (row or {}).get("decided_by"),
+            "kind": "short",
+            "can_its_me_clear": True,
             "locked_until": None,
             "server_now": now_iso,
             "lockdown_id": None,
@@ -234,6 +262,9 @@ def serialize_lockdown_payload(row: dict | None) -> dict[str, Any]:
         "status": row.get("status"),
         "decided_by": row.get("decided_by"),
         "gateway": row.get("gateway"),
+        "kind": "short",
+        "can_its_me_clear": True,
+        "reason_code": "ACCOUNT_LOCKDOWN",
         "locked_until": row.get("locked_until"),
         "server_now": now_iso,
         "lockdown_id": row.get("id"),
@@ -545,6 +576,33 @@ def apply_decision_token(admin, raw_token: str, ip: str = "unknown") -> tuple[bo
             ip,
             format_attempt_reason("LOCKDOWN_CLEARED_BY_USER", device_class),
         )
+        # Strict Precedence Rule (C.4): IT'S ME clears ONLY the short lockdown; NEVER clears a 3-hour Critical Risk Lockdown
+        from services.risk_engine import get_active_risk_lockdown
+
+        risk_lock = get_active_risk_lockdown(admin, user_id)
+        if risk_lock:
+            return True, {
+                "alreadyDecided": False,
+                "active": True,
+                "extended": False,
+                "riskLockdownActive": True,
+                "kind": "risk_critical",
+                "canItsMeClear": False,
+                "status": "active",
+                "decidedBy": "its_me",
+                "action": "its_me",
+                "gateway": "risk_engine",
+                "lockdown_id": risk_lock["id"],
+                "locked_until": risk_lock["locked_until"],
+                "server_now": risk_lock["server_now"],
+                "lockedUntil": risk_lock["locked_until"],
+                "suggestResetPassword": True,
+                "resetPasswordUrl": f"{Config.FRONTEND_URL}/auth/login?forgot=1",
+                "message": (
+                    "Short login attempt lock cleared, however a 3-hour Critical Risk Lockdown "
+                    "is still active. IT'S ME verification cannot clear a critical risk lockdown."
+                ),
+            }
         return True, {
             "alreadyDecided": False,
             "active": False,

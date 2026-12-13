@@ -86,6 +86,9 @@ export async function apiRequest(path, { method = 'GET', body, csrf = false, sig
       lockdown_id: data.lockdown_id,
       gateway: data.gateway,
       extended: data.extended,
+      kind: data.kind,
+      can_its_me_clear: data.can_its_me_clear,
+      reason_code: data.reason_code,
     };
   }
 
@@ -182,11 +185,13 @@ export const authApi = {
   getAnalyticsTrend: (opts) => apiRequest('/api/analytics/trend', opts),
 
   // Server-Authoritative Security Lockdown APIs (/api/lockdown/*)
-  getLockdownStatus: (idHint = '', opts = {}) =>
-    apiRequest(
-      idHint ? `/api/lockdown/status?id=${encodeURIComponent(idHint)}` : '/api/lockdown/status',
-      opts
-    ),
+  getLockdownStatus: (idHint = '', opts = {}, kindHint = '') => {
+    const params = new URLSearchParams();
+    if (idHint) params.set('id', idHint);
+    if (kindHint) params.set('kind', kindHint);
+    const qs = params.toString();
+    return apiRequest(qs ? `/api/lockdown/status?${qs}` : '/api/lockdown/status', opts);
+  },
   previewLockdownDecision: (token, opts = {}) =>
     apiRequest(`/api/lockdown/decide?t=${encodeURIComponent(token || '')}&format=json`, opts),
   submitLockdownDecision: (token) =>

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from config import Config
 from extensions import limiter
+from middleware.auth_required import public_route
 from routes.auth import _clear_session_cookies, _client_ip, _error
 from services.lockdown import (
     apply_decision_token,
@@ -21,8 +22,9 @@ from services.lockdown import (
     lookup_decision_token,
     serialize_lockdown_payload,
     set_lockdown_cookie,
-    verify_lockdown_cookie,
+    verify_lockdown_cookie_typed,
 )
+from services.risk_engine import get_active_risk_lockdown
 from services.supabase_client import get_admin_client
 
 lockdown_bp = Blueprint("lockdown", __name__, url_prefix="/api/lockdown")
@@ -56,7 +58,7 @@ def _render_html_decision_page(info: dict, token: str, is_post_result: bool = Fa
             </button>
           </form>
         """
-    elif info.get("suggestResetPassword"):
+    elif info.get("riskLockdownActive") or info.get("suggestResetPassword"):
         action_block = f"""
           <div style="margin-top:18px;">
             <a href="{reset_url}" style="display:inline-block;min-height:44px;line-height:44px;padding:0 22px;border-radius:12px;border:1px solid #E39BB8;background:#8E293D;color:#F5F3FA;font-weight:700;text-decoration:none;">
@@ -88,15 +90,20 @@ def _render_html_decision_page(info: dict, token: str, is_post_result: bool = Fa
 
 
 @lockdown_bp.get("/status")
+@public_route("Lockdown status probe (no PII)")
 @limiter.limit("60 per minute")
 def lockdown_status():
     """
     Checks signed mfbas_lockdown cookie (or validated ?id= hint) and returns live server remaining timing.
-    Zero personal information (no email/username/IP) is returned.
+    Enforces precedence: 3-hour Critical Risk Lockdown outranks short lockdown. Zero PII returned.
     """
-    cookie_lockdown_id = verify_lockdown_cookie(request.cookies.get(Config.LOCKDOWN_COOKIE_NAME))
+    cookie_kind, cookie_lockdown_id = verify_lockdown_cookie_typed(
+        request.cookies.get(Config.LOCKDOWN_COOKIE_NAME)
+    )
     query_id = (request.args.get("id") or "").strip()
+    query_kind = (request.args.get("kind") or "").strip()
     lockdown_id = cookie_lockdown_id or (query_id if UUID_RE.match(query_id) else None)
+    eff_kind = cookie_kind or ("risk_critical" if query_kind == "risk_critical" else "short")
 
     if not lockdown_id:
         resp = make_response(jsonify(serialize_lockdown_payload(None)), 200)
@@ -105,18 +112,47 @@ def lockdown_status():
         return resp
 
     admin = get_admin_client()
-    row = get_lockdown_by_id(admin, lockdown_id)
+    row = None
+    if eff_kind == "risk_critical":
+        try:
+            rl_rows = (
+                admin.table("risk_lockdowns")
+                .select("account_id,status")
+                .eq("id", lockdown_id)
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+            if rl_rows and rl_rows[0].get("account_id"):
+                row = get_active_risk_lockdown(admin, rl_rows[0]["account_id"])
+        except Exception:
+            row = None
+    else:
+        row = get_lockdown_by_id(admin, lockdown_id)
+        if row and row.get("user_id"):
+            # Promote transparently if a 3-hour Critical Risk Lockdown also exists for this user
+            risk_row = get_active_risk_lockdown(admin, row["user_id"])
+            if risk_row:
+                row = risk_row
+
     payload = serialize_lockdown_payload(row)
 
     resp = make_response(jsonify(payload), 200)
-    if payload["active"] and row:
-        set_lockdown_cookie(resp, row["id"], row["locked_until"])
+    if payload["active"] and payload.get("lockdown_id"):
+        set_lockdown_cookie(
+            resp,
+            payload["lockdown_id"],
+            payload["locked_until"],
+            kind=payload.get("kind") or "short",
+        )
     else:
         clear_lockdown_cookie(resp)
     return resp
 
 
 @lockdown_bp.get("/decide")
+@public_route("Email lockdown decision preview")
 @limiter.limit("30 per minute")
 def lockdown_decide_preview():
     """
@@ -141,6 +177,7 @@ def lockdown_decide_preview():
 
 
 @lockdown_bp.post("/decide")
+@public_route("Email lockdown token decision")
 @limiter.limit("20 per minute")
 def lockdown_decide_submit():
     """Performs 'its_me' or 'not_me' from JSON API or HTML form submit (single-use, first-wins)."""
@@ -168,7 +205,10 @@ def lockdown_decide_submit():
             200 if ok else 400,
         )
         resp.headers["Content-Type"] = "text/html; charset=utf-8"
-        if ok and result.get("status") == "cleared_by_user":
+        if ok and result.get("riskLockdownActive") and result.get("lockdown_id") and result.get("locked_until"):
+            _clear_session_cookies(resp)
+            set_lockdown_cookie(resp, result["lockdown_id"], result["locked_until"], kind="risk_critical")
+        elif ok and result.get("status") == "cleared_by_user":
             _clear_session_cookies(resp)
             clear_lockdown_cookie(resp)
         elif ok and result.get("active") and result.get("lockdown_id") and result.get("locked_until"):
@@ -180,7 +220,10 @@ def lockdown_decide_submit():
         return _error(400, result.get("code", "INVALID_TOKEN"), result.get("message", "Invalid verification token."))
 
     resp = make_response(jsonify(result), 200)
-    if result.get("status") == "cleared_by_user":
+    if result.get("riskLockdownActive") and result.get("lockdown_id") and result.get("locked_until"):
+        _clear_session_cookies(resp)
+        set_lockdown_cookie(resp, result["lockdown_id"], result["locked_until"], kind="risk_critical")
+    elif result.get("status") == "cleared_by_user":
         # Clear any old session cookie so IT'S ME routes to Login only with Dashboard locked
         _clear_session_cookies(resp)
         clear_lockdown_cookie(resp)

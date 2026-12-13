@@ -25,6 +25,7 @@ import { VAULT_MAX_FILE_BYTES, VAULT_MAX_FILES_PER_IMPORT, VAULT_PIPELINE_STAGES
 import { useToast } from '../context/ToastContext';
 import { useDashboardChrome } from '../hooks/useDashboardChrome';
 import { vaultApi } from '../services/vaultApi';
+import { ingestRiskPayload, refreshRiskSummary } from '../utils/riskStore';
 
 const DECISION_STYLE = {
   ALLOW: 'border-[#B9A7E8]/55 bg-[#6B4FBB]/35 text-[#F5F3FA]',
@@ -148,6 +149,9 @@ export default function AbacPolicyEnginePage() {
         setScannerHealth(abacRes.scannerHealth || null);
         setStorageProvider(abacRes.storageProvider || 'supabase');
         setRiskSummary(abacRes.risk || null);
+        if (abacRes.risk) {
+          ingestRiskPayload({ risk: abacRes.risk }, { notifyDelta: true });
+        }
         setVaultStats(abacRes.vaultStats || null);
         setVaultFiles(abacRes.vaultFiles || []);
       } catch (err) {
@@ -269,9 +273,11 @@ export default function AbacPolicyEnginePage() {
         } else if (alreadyCommitted) {
           setWorkflowStage('UPLOAD_SUCCESSFUL');
           void loadOverview();
+          void refreshRiskSummary({ force: true });
         } else {
           setWorkflowStage('BLOCKED');
           void loadOverview();
+          void refreshRiskSummary({ force: true });
         }
       }
     },
@@ -364,6 +370,7 @@ export default function AbacPolicyEnginePage() {
     try {
       const res = await vaultApi.evaluateAbac({ action: evalAction });
       setEvalResult(res.evaluation);
+      void refreshRiskSummary({ force: true });
     } catch (err) {
       showToast(err?.message || 'ABAC evaluation failed.', 'error');
     } finally {

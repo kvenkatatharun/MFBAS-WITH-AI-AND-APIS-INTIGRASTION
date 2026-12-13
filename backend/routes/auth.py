@@ -29,6 +29,7 @@ from extensions import limiter
 from middleware.auth_required import (
     auth_required,
     issue_session_tokens,
+    public_route,
     resolve_optional_session_with_lockdown,
     revoke_session_token,
 )
@@ -59,6 +60,13 @@ from services.lockdown import (
     serialize_lockdown_payload,
     set_lockdown_cookie,
     start_lockdown,
+)
+from services.risk_context import evaluate_auth_context_and_correlations
+from services.risk_engine import (
+    record_keystroke_failure_signal,
+    record_keystroke_success_signal,
+    record_wrong_password_signal,
+    resolve_active_account_lock,
 )
 from services.mailer import send_password_reset_email
 from services.notify import (
@@ -161,22 +169,27 @@ def _record_attempt(admin, user_id: str | None, ip: str, success: bool, reason_c
 
 def _lockdown_error_response(lock_info: dict, message: str):
     """Builds standard 423 ACCOUNT_LOCKDOWN JSON response and attaches signed mfbas_lockdown cookie."""
+    kind = lock_info.get("kind") or ("risk_critical" if lock_info.get("gateway") == "risk_engine" else "short")
     resp = make_response(
         jsonify(
             {
                 "code": "ACCOUNT_LOCKDOWN",
+                "reason_code": lock_info.get("reason_code") or "ACCOUNT_LOCKDOWN",
                 "message": message,
                 "locked_until": lock_info.get("locked_until"),
                 "server_now": lock_info.get("server_now"),
-                "lockdown_id": lock_info.get("lockdown_id"),
+                "lockdown_id": lock_info.get("lockdown_id") or lock_info.get("id"),
                 "gateway": lock_info.get("gateway"),
+                "kind": kind,
+                "can_its_me_clear": bool(lock_info.get("can_its_me_clear", kind != "risk_critical")),
                 "extended": bool(lock_info.get("extended", False)),
             }
         ),
         423,
     )
-    if lock_info.get("lockdown_id") and lock_info.get("locked_until"):
-        set_lockdown_cookie(resp, lock_info["lockdown_id"], lock_info["locked_until"])
+    lid = lock_info.get("lockdown_id") or lock_info.get("id")
+    if lid and lock_info.get("locked_until"):
+        set_lockdown_cookie(resp, lid, lock_info["locked_until"], kind=kind)
     return resp
 
 
@@ -239,29 +252,77 @@ def _record_and_fail(
     post_password: bool = False,
 ):
     """
-    Records failure reason code + device class:
-    - Wrong-password attempts (post_password=False) use IP/account rate limit and NEVER start a lockdown.
-    - Post-password keystroke failures (post_password=True) increment the keystroke counter toward 8 -> 423 ACCOUNT_LOCKDOWN.
+    Records failure reason code + device class and emits live Risk Engine signals:
+    - Wrong-password attempts (post_password=False) raise score +1 (max +10/hr) and NEVER start short lockdown.
+    - Post-password keystroke failures (post_password=True) raise risk score immediately (+4/+6/+16 at 8th)
+      and check both 8-failure short lockdown and >=80 3-hour critical risk lockdown precedence.
     """
     _record_attempt(admin, user_id, ip, False, format_attempt_reason(code, device_class))
+    ua = request.headers.get("User-Agent", "")
+    risk_meta = None
 
     if post_password and profile and user_id:
+        risk_meta = record_keystroke_failure_signal(
+            admin,
+            profile,
+            source_id=secrets.token_hex(12),
+            reason_code=code,
+            ip=ip,
+            device_class=device_class,
+            user_agent=ua,
+        )
+        ctx_eval = evaluate_auth_context_and_correlations(
+            admin,
+            profile,
+            ip=ip,
+            user_agent=ua,
+            device_class=device_class,
+            auth_event_id=f"ks_fail:{user_id}:{secrets.token_hex(8)}",
+            method="keystroke",
+            outcome="fail",
+        )
+        ctx_locked = any(
+            ev.get("lockdown_created") or ev.get("lockdown_active")
+            for ev in (ctx_eval.get("events") or [])
+        )
         ks_fails = count_post_password_keystroke_fails(admin, user_id)
         remaining = max(0, Config.LOCKDOWN_KEYSTROKE_FAILS - ks_fails)
+
         if remaining <= 0:
-            lock_info = start_lockdown(
+            short_info = start_lockdown(
                 admin,
                 profile,
                 gateway="keystroke",
                 ip=ip,
                 device_class=device_class,
-                user_agent=request.headers.get("User-Agent", ""),
+                user_agent=ua,
             )
+            # Precedence rule: 3-hour critical risk lockdown outranks 2-minute short lockdown
+            eff_lock = resolve_active_account_lock(admin, user_id) or short_info
             return _lockdown_error_response(
-                lock_info,
-                "Too many failed keystroke attempts. Security lockdown activated.",
+                eff_lock,
+                "Critical risk lockdown active (3 hours)."
+                if eff_lock.get("kind") == "risk_critical"
+                else "Too many failed keystroke attempts. Security lockdown activated.",
             )
+
+        if ctx_locked or risk_meta.get("lockdown_created") or risk_meta.get("lockdown_active"):
+            eff_lock = resolve_active_account_lock(admin, user_id)
+            if eff_lock:
+                return _lockdown_error_response(
+                    eff_lock,
+                    "Account locked for 3 hours due to critical security risk score.",
+                )
     else:
+        if user_id and code == "INVALID_CREDENTIALS":
+            risk_meta = record_wrong_password_signal(admin, user_id, source_id=secrets.token_hex(12))
+            if risk_meta.get("lockdown_created") or risk_meta.get("lockdown_active"):
+                eff_lock = resolve_active_account_lock(admin, user_id)
+                if eff_lock:
+                    return _lockdown_error_response(
+                        eff_lock,
+                        "Account locked for 3 hours due to critical security risk score.",
+                    )
         pw_fails = _count_wrong_password_failures(admin, user_id, ip)
         remaining = max(0, Config.MAX_FAILED_ATTEMPTS - pw_fails)
         if remaining <= 0:
@@ -277,7 +338,12 @@ def _record_and_fail(
         if append_remaining
         else message
     )
-    return _error(status, code, full_msg, {"remainingAttempts": remaining})
+    extra: dict[str, object] = {"remainingAttempts": remaining}
+    if risk_meta:
+        extra["riskScore"] = risk_meta.get("score")
+        extra["riskBand"] = risk_meta.get("band")
+        extra["riskDelta"] = risk_meta.get("delta")
+    return _error(status, code, full_msg, extra)
 
 
 class KeyEventSchema(BaseModel):
@@ -436,6 +502,7 @@ def validate_and_enroll_samples(
 
 
 @auth_bp.get("/challenge")
+@public_route("Issue anti-replay keystroke challenge")
 @limiter.limit("40 per minute")
 def get_challenge():
     """Issues a short-lived, single-use anti-replay challenge token before typing."""
@@ -447,6 +514,7 @@ def get_challenge():
 
 
 @auth_bp.post("/register")
+@public_route("User registration")
 @limiter.limit("30 per hour")
 def register():
     body = request.get_json(silent=True) or {}
@@ -632,6 +700,7 @@ def register():
 
 
 @auth_bp.post("/login")
+@public_route("Keystroke login gateway")
 @limiter.limit("40 per 15 minutes")
 def login():
     device_class = classify_device(request)
@@ -674,13 +743,15 @@ def login():
 
     user_id = profile["id"] if profile else None
 
-    # 0. Active server lockdown guard: reject immediately with 423 and skip all remaining checks
+    # 0. Active risk or short lockdown guard: reject immediately with 423 (risk outranks short)
     if user_id:
-        active_lock = get_active_lockdown_for_user(admin, user_id)
+        active_lock = resolve_active_account_lock(admin, user_id)
         if active_lock:
             return _lockdown_error_response(
-                serialize_lockdown_payload(active_lock),
-                "Account is currently under Security Lockdown.",
+                active_lock,
+                "Account locked for 3 hours due to critical security risk score."
+                if active_lock.get("kind") == "risk_critical"
+                else "Account is currently under Security Lockdown.",
             )
 
     # 1. Wrong-password rate limit check (never triggers red-screen lockdown)
@@ -875,10 +946,23 @@ def login():
             post_password=True,
         )
 
-    # 9. Pass -> adapt template (0.85 * old + 0.15 * cur), re-encrypt with fresh nonce, never alter band/enrolled_wpm
+    # 9. Pass -> adapt template (0.85 * old + 0.15 * cur), re-encrypt with fresh nonce, emit recovery bonus
     _record_attempt(admin, user_id, ip, True, format_attempt_reason("VERIFIED", device_class))
     if via_backup:
         _record_attempt(admin, user_id, ip, True, format_attempt_reason("LOGIN_VIA_BACKUP", device_class))
+    risk_recovery = record_keystroke_success_signal(
+        admin, profile, auth_event_id=f"{user_id}:{data.challengeNonce}"
+    )
+    evaluate_auth_context_and_correlations(
+        admin,
+        profile,
+        ip=ip,
+        user_agent=request.headers.get("User-Agent", ""),
+        device_class=device_class,
+        auth_event_id=f"ks_ok:{user_id}:{data.challengeNonce}",
+        method="keystroke",
+        outcome="success",
+    )
     save_keystroke_session_async(
         admin, user_id=user_id, kind="login", passed=True, events=raw_events,
         total_key_presses=data.totalKeyPresses, wpm=server_wpm,
@@ -918,6 +1002,11 @@ def login():
                 "message": "MFBAS verification passed.",
                 "wpm": round(server_wpm, 1),
                 "csrfToken": csrf_token,
+                "risk": {
+                    "score": risk_recovery.get("score"),
+                    "band": risk_recovery.get("band"),
+                    "delta": risk_recovery.get("delta"),
+                },
                 "user": {
                     "id": profile["id"],
                     "username": profile["username"],
@@ -965,6 +1054,7 @@ def login():
 
 
 @auth_bp.post("/logout")
+@public_route("O(1) session logout")
 def logout():
     """
     Fast O(1) logout (<5ms): revokes the JWT `jti` in memory and clears session cookies.
@@ -1001,6 +1091,7 @@ def me():
 
 
 @auth_bp.get("/session")
+@public_route("Quiet boot session & lockdown sync")
 def session_state():
     """
     Quiet boot-time session probe returning HTTP 200 even when anonymous,
@@ -1014,8 +1105,14 @@ def session_state():
         resp = make_response(jsonify(payload), 200)
         if active_lock and active_lock.get("active"):
             _clear_session_cookies(resp)
-            if active_lock.get("lockdown_id") and active_lock.get("locked_until"):
-                set_lockdown_cookie(resp, active_lock["lockdown_id"], active_lock["locked_until"])
+            lid = active_lock.get("lockdown_id") or active_lock.get("id")
+            if lid and active_lock.get("locked_until"):
+                set_lockdown_cookie(
+                    resp,
+                    lid,
+                    active_lock["locked_until"],
+                    kind=active_lock.get("kind") or "short",
+                )
         return resp
 
     acct_type = "sub" if is_sub_account(user) else "main"
@@ -1041,6 +1138,7 @@ def session_state():
 
 
 @auth_bp.post("/forgot-password")
+@public_route("Password reset request")
 @limiter.limit("5 per 15 minutes")
 def forgot_password():
     body = request.get_json(silent=True) or {}
@@ -1083,6 +1181,7 @@ def forgot_password():
 
 
 @auth_bp.post("/reset-password")
+@public_route("Password reset token submit")
 @limiter.limit("10 per 15 minutes")
 def reset_password():
     body = request.get_json(silent=True) or {}

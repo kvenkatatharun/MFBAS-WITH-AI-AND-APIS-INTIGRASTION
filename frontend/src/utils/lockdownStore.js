@@ -8,6 +8,7 @@
 import { authApi } from '../services/authApi';
 
 const STORAGE_HINT_KEY = 'mfbas_lockdown_id';
+const STORAGE_KIND_KEY = 'mfbas_lockdown_kind';
 const STORAGE_SYNC_KEY = 'mfbas_lockdown_sync';
 const CHANNEL_NAME = 'mfbas_lockdown_channel';
 const POLL_INTERVAL_MS = 2000;
@@ -29,6 +30,15 @@ function readInitialHint() {
   }
 }
 
+function readInitialKind() {
+  if (typeof window === 'undefined') return '';
+  try {
+    return window.localStorage.getItem(STORAGE_KIND_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
 let state = {
   bootChecking: Boolean(readInitialHint()),
   active: false,
@@ -36,6 +46,10 @@ let state = {
   status: 'none', // 'none' | 'active' | 'extended' | 'cleared_by_user' | 'expired'
   decidedBy: null,
   gateway: 'keystroke',
+  kind: readInitialKind() || 'short', // 'short' | 'risk_critical'
+  canItsMeClear: readInitialKind() !== 'risk_critical',
+  reasonCode: '',
+  reason: '',
   lockdownId: null,
   lockedUntilMs: 0,
   serverOffsetMs: 0,
@@ -53,13 +67,19 @@ function emit() {
   });
 }
 
-function saveHint(id) {
+function saveHint(id, kind = '') {
   if (typeof window === 'undefined') return;
   try {
     if (id) {
       window.localStorage.setItem(STORAGE_HINT_KEY, String(id));
+      if (kind) {
+        window.localStorage.setItem(STORAGE_KIND_KEY, String(kind));
+      } else {
+        window.localStorage.removeItem(STORAGE_KIND_KEY);
+      }
     } else {
       window.localStorage.removeItem(STORAGE_HINT_KEY);
+      window.localStorage.removeItem(STORAGE_KIND_KEY);
     }
   } catch {
     // Ignore storage errors
@@ -185,15 +205,19 @@ function startPoll() {
 
 export function activateLockdownFromResponse(payload = {}, broadcast = true) {
   ensureCrossTabListeners();
+  const isCriticalRisk =
+    payload.kind === 'risk_critical' || payload.gateway === 'risk_engine';
+  const defaultDurationMs = isCriticalRisk ? 10_800_000 : 120_000;
   const rawUntil = payload.locked_until || payload.lockedUntil;
-  const lockedUntilMs = rawUntil ? Date.parse(rawUntil) : Date.now() + 120_000;
+  const lockedUntilMs = rawUntil ? Date.parse(rawUntil) : Date.now() + defaultDurationMs;
   const serverNowMs = payload.server_now ? Date.parse(payload.server_now) : Date.now();
   const offset = Number.isFinite(serverNowMs) ? serverNowMs - Date.now() : 0;
 
   const id = payload.lockdown_id || state.lockdownId || getStoredLockdownHint() || null;
-  if (id) saveHint(id);
+  const effKind = isCriticalRisk ? 'risk_critical' : 'short';
+  if (id) saveHint(id, effKind);
 
-  const isExtended = Boolean(payload.extended) || payload.status === 'extended';
+  const isExtended = !isCriticalRisk && (Boolean(payload.extended) || payload.status === 'extended');
 
   state = {
     ...state,
@@ -202,9 +226,13 @@ export function activateLockdownFromResponse(payload = {}, broadcast = true) {
     extended: isExtended,
     status: isExtended ? 'extended' : 'active',
     decidedBy: payload.decided_by || payload.decidedBy || state.decidedBy,
-    gateway: payload.gateway || state.gateway || 'keystroke',
+    gateway: payload.gateway || (isCriticalRisk ? 'risk_engine' : state.gateway || 'keystroke'),
+    kind: effKind,
+    canItsMeClear: payload.can_its_me_clear !== undefined ? Boolean(payload.can_its_me_clear) : !isCriticalRisk,
+    reasonCode: payload.reason_code || state.reasonCode || '',
+    reason: payload.reason || state.reason || '',
     lockdownId: id,
-    lockedUntilMs: Number.isFinite(lockedUntilMs) ? lockedUntilMs : Date.now() + 120_000,
+    lockedUntilMs: Number.isFinite(lockedUntilMs) ? lockedUntilMs : Date.now() + defaultDurationMs,
     serverOffsetMs: offset,
     endedReason: '',
     soundMuted: false,
@@ -223,6 +251,10 @@ export function activateLockdownFromResponse(payload = {}, broadcast = true) {
         status: state.status,
         decided_by: state.decidedBy,
         gateway: state.gateway,
+        kind: effKind,
+        can_its_me_clear: state.canItsMeClear,
+        reason_code: state.reasonCode,
+        reason: state.reason,
       },
     });
   }
@@ -232,13 +264,17 @@ export function clearLockdownLocal(reason = 'expired', broadcast = true) {
   ensureCrossTabListeners();
   const wasActive = state.active;
   stopPoll();
-  saveHint('');
+  saveHint('', '');
   state = {
     ...state,
     bootChecking: false,
     active: false,
     extended: false,
     status: reason,
+    kind: 'short',
+    canItsMeClear: true,
+    reasonCode: '',
+    reason: '',
     lockdownId: null,
     lockedUntilMs: 0,
     serverOffsetMs: 0,
@@ -265,9 +301,10 @@ export async function syncLockdownFromServer() {
   }
 
   const hint = state.lockdownId || getStoredLockdownHint();
+  const kindHint = state.kind || readInitialKind();
   inFlightSync = (async () => {
     try {
-      const res = await authApi.getLockdownStatus(hint);
+      const res = await authApi.getLockdownStatus(hint, {}, kindHint);
       if (res?.active && res.locked_until) {
         activateLockdownFromResponse(res, false);
         return res;

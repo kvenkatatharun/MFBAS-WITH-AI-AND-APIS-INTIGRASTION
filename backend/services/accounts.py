@@ -19,6 +19,7 @@ from services.vault_storage import delete_user_vault_objects_best_effort
 from services.vault_pipeline import invalidate_user_vault_cache
 from services.device import format_attempt_reason
 from services.lockdown import get_active_lockdown_for_user, parse_iso_utc
+from services.risk_engine import resolve_active_account_lock
 from services.notify import (
     send_sub_account_added_notice_email,
     send_sub_account_created_email,
@@ -176,7 +177,7 @@ def switch_primary_to_sub_account(
     if not sub_row:
         raise SubAccountRuleError(404, "NOT_FOUND", "Sub account not found.")
 
-    if get_active_lockdown_for_user(admin, sub_row["id"]):
+    if resolve_active_account_lock(admin, sub_row["id"]):
         raise SubAccountRuleError(
             403,
             "SUB_ACCOUNT_LOCKED",
@@ -352,20 +353,8 @@ def _find_locked_child_ids(admin, child_ids: list[str]) -> set[str]:
     now = datetime.now(timezone.utc)
     for cid in child_ids:
         try:
-            res = (
-                admin.table("lockdowns")
-                .select("status,locked_until")
-                .eq("user_id", cid)
-                .order("started_at", desc=True)
-                .limit(3)
-                .execute()
-            )
-            for row in res.data or []:
-                if row.get("status") in ("active", "extended"):
-                    until_dt = parse_iso_utc(row.get("locked_until"))
-                    if until_dt is None or now < until_dt:
-                        locked.add(cid)
-                        break
+            if resolve_active_account_lock(admin, cid):
+                locked.add(cid)
         except Exception:
             continue
     return locked
@@ -557,7 +546,7 @@ def create_sub_account(
 
 
 def delete_optional_vault_rows(admin, target_id: str) -> None:
-    """Deletes File Vault & ABAC rows for target_id (silently skips un-migrated environments)."""
+    """Deletes File Vault, ABAC, and Risk Engine ledger rows for target_id (silently skips un-migrated tables)."""
     for table_name, col in (
         ("vault_audit", "user_id"),
         ("quarantine_files", "owner_id"),
@@ -565,6 +554,10 @@ def delete_optional_vault_rows(admin, target_id: str) -> None:
         ("import_jobs", "owner_id"),
         ("vault_files", "owner_id"),
         ("google_connections", "user_id"),
+        ("risk_context_profiles", "account_id"),
+        ("risk_lockdowns", "account_id"),
+        ("risk_events", "account_id"),
+        ("risk_scores", "account_id"),
     ):
         try:
             admin.table(table_name).delete().eq(col, target_id).execute()
@@ -574,6 +567,12 @@ def delete_optional_vault_rows(admin, target_id: str) -> None:
                 continue
             raise AccountCleanupError(table_name, exc) from exc
     invalidate_user_vault_cache(target_id)
+    try:
+        from services.risk_engine import invalidate_risk_cache
+
+        invalidate_risk_cache(target_id)
+    except Exception:
+        pass
 
 
 def delete_user_full_cleanup(

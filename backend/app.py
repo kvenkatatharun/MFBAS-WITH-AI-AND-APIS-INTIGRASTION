@@ -15,6 +15,7 @@ from werkzeug.exceptions import HTTPException
 
 from config import Config
 from extensions import limiter
+from middleware.auth_required import public_route, register_central_security_guard
 from routes.accounts import accounts_bp
 from routes.analytics import analytics_bp
 from routes.auth import auth_bp
@@ -50,6 +51,10 @@ def create_app() -> Flask:
     handler.setFormatter(JsonLogFormatter())
     app.logger.handlers = [handler]
     app.logger.setLevel(logging.INFO)
+    mfbas_logger = logging.getLogger("mfbas")
+    mfbas_logger.handlers = [handler]
+    mfbas_logger.setLevel(logging.INFO)
+    mfbas_logger.propagate = False
 
     allowed_origins = sorted(
         {
@@ -71,6 +76,8 @@ def create_app() -> Flask:
     )
 
     limiter.init_app(app)
+    # Central deny-by-default session/lockdown/session_version guard across all non-public routes
+    register_central_security_guard(app)
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(dashboard_bp)
@@ -116,6 +123,7 @@ def create_app() -> Flask:
         return jsonify({"code": code, "message": message}), status
 
     @app.get("/api/health")
+    @public_route("Public health probe")
     def health():
         return jsonify({"status": "ok", "service": "mfbas-api"}), 200
 

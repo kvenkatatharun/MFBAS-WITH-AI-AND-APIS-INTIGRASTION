@@ -9,6 +9,7 @@ OTP ZEN Gateway Routes (/api/auth/otp/*)
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import math
+import secrets
 import time
 
 from flask import Blueprint, current_app, jsonify, make_response, request
@@ -16,7 +17,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from config import Config, get_band_bounds_by_name
 from extensions import limiter
-from middleware.auth_required import issue_session_tokens
+from middleware.auth_required import issue_session_tokens, public_route
 from routes.auth import (
     _client_ip,
     _error,
@@ -31,6 +32,14 @@ from services.lockdown import (
     get_active_lockdown_for_user,
     serialize_lockdown_payload,
     start_lockdown,
+)
+from services.risk_context import evaluate_auth_context_and_correlations
+from services.risk_engine import (
+    record_otp_expired_signal,
+    record_otp_success_signal,
+    record_otp_wrong_signal,
+    record_wrong_password_signal,
+    resolve_active_account_lock,
 )
 from services.notify import (
     get_otp_delivery_status,
@@ -308,6 +317,7 @@ def _issue_and_send_otp(
 
 
 @otp_bp.post("/request")
+@public_route("OTP ZEN login code request")
 @limiter.limit("30 per hour")
 @limiter.limit(lambda: f"{Config.OTP_REQUESTS_PER_HOUR} per hour", key_func=_otp_account_rate_key)
 def otp_request():
@@ -361,12 +371,14 @@ def otp_request():
         _record_attempt(admin, None, ip, False, format_attempt_reason("INVALID_CREDENTIALS", device_class))
         return _error(401, "INVALID_CREDENTIALS", "Invalid credentials.")
 
-    # Reject immediately before sending any OTP or checking password if user is under active lockdown
-    active_lock = get_active_lockdown_for_user(admin, user_id)
+    # Reject immediately before sending any OTP or checking password if user is under active risk or short lockdown
+    active_lock = resolve_active_account_lock(admin, user_id)
     if active_lock:
         return _lockdown_error_response(
-            serialize_lockdown_payload(active_lock),
-            "Account is currently under Security Lockdown.",
+            active_lock,
+            "Account locked for 3 hours due to critical security risk score."
+            if active_lock.get("kind") == "risk_critical"
+            else "Account is currently under Security Lockdown.",
         )
 
     # Wave 2: concurrent lockout + recent OTP reads (plus password check if username login)
@@ -400,6 +412,14 @@ def otp_request():
 
     if not pw_ok:
         _record_attempt(admin, user_id, ip, False, format_attempt_reason("INVALID_CREDENTIALS", device_class))
+        pw_risk = record_wrong_password_signal(admin, user_id, source_id=secrets.token_hex(12))
+        if pw_risk.get("lockdown_created") or pw_risk.get("lockdown_active"):
+            eff_lock = resolve_active_account_lock(admin, user_id)
+            if eff_lock:
+                return _lockdown_error_response(
+                    eff_lock,
+                    "Account locked for 3 hours due to critical security risk score.",
+                )
         total_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
         current_app.logger.info(
             f"otp_request_timing outcome=INVALID_CREDENTIALS profile_read_ms={t_prof_ms} pw_check_ms={t_pw_ms} db_checks_ms={t_db_ms} total_ms={total_ms}"
@@ -472,6 +492,7 @@ def otp_request():
 
 
 @otp_bp.get("/status")
+@public_route("OTP delivery status check")
 @limiter.limit("60 per minute")
 def otp_status():
     """
@@ -499,6 +520,7 @@ def otp_status():
 
 
 @otp_bp.post("/resend")
+@public_route("OTP ZEN code resend")
 @limiter.limit("20 per hour")
 @limiter.limit(lambda: f"{Config.OTP_REQUESTS_PER_HOUR} per hour", key_func=_otp_account_rate_key)
 def otp_resend():
@@ -524,11 +546,13 @@ def otp_resend():
         return _error(401, "INVALID_CREDENTIALS", "Please sign in with your password first.")
 
     user_id = profile["id"]
-    active_lock = get_active_lockdown_for_user(admin, user_id)
+    active_lock = resolve_active_account_lock(admin, user_id)
     if active_lock:
         return _lockdown_error_response(
-            serialize_lockdown_payload(active_lock),
-            "Account is currently under Security Lockdown.",
+            active_lock,
+            "Account locked for 3 hours due to critical security risk score."
+            if active_lock.get("kind") == "risk_critical"
+            else "Account is currently under Security Lockdown.",
         )
 
     now = datetime.now(timezone.utc)
@@ -594,6 +618,7 @@ def otp_resend():
 
 
 @otp_bp.post("/verify")
+@public_route("OTP ZEN verification submit")
 @limiter.limit("30 per 15 minutes")
 def otp_verify():
     body = request.get_json(silent=True) or {}
@@ -633,7 +658,7 @@ def otp_verify():
         return get_admin_client() if type(admin).__module__.startswith("supabase") else admin
 
     def _q_lock():
-        return get_active_lockdown_for_user(_worker_admin(), user_id)
+        return resolve_active_account_lock(_worker_admin(), user_id)
 
     def _q_otps():
         return (
@@ -650,8 +675,10 @@ def otp_verify():
     active_lock = f_lock.result()
     if active_lock:
         return _lockdown_error_response(
-            serialize_lockdown_payload(active_lock),
-            "Account is currently under Security Lockdown.",
+            active_lock,
+            "Account locked for 3 hours due to critical security risk score."
+            if active_lock.get("kind") == "risk_critical"
+            else "Account is currently under Security Lockdown.",
         )
     try:
         otp_res = f_otp.result()
@@ -676,6 +703,8 @@ def otp_verify():
     if expires_dt is None or now > expires_dt:
         _invalidate_code_by_id(admin, row.get("id"))
         _record_attempt(admin, user_id, ip, False, format_attempt_reason("OTP_EXPIRED", device_class))
+        # Expired OTP without wrong entry adds +0 penalty (ledger log only)
+        record_otp_expired_signal(admin, user_id, otp_id=str(row.get("id") or secrets.token_hex(8)))
         return _error(410, "OTP_EXPIRED", "Code expired. Generate a new one.")
 
     attempts = int(row.get("attempts") or 0)
@@ -700,13 +729,22 @@ def otp_verify():
         if new_attempts >= Config.OTP_MAX_ATTEMPTS:
             patch["used_at"] = now_iso
         if remaining == 0:
-            # Consume dead OTP, log OTP_INVALID, and start lockdown concurrently using per-thread clients
+            # Consume dead OTP, log OTP_INVALID, add +15 OTP risk signal, and start short/critical lockdown
             def _worker_admin():
                 return get_admin_client() if type(admin).__module__.startswith("supabase") else admin
 
             f_upd = _CHECK_POOL.submit(lambda: _worker_admin().table("otp_codes").update(patch).eq("id", row["id"]).execute())
             f_att = _CHECK_POOL.submit(lambda: _record_attempt(_worker_admin(), user_id, ip, False, format_attempt_reason("OTP_INVALID", device_class)))
-            lock_info = start_lockdown(
+            f_risk = _CHECK_POOL.submit(
+                record_otp_wrong_signal,
+                _worker_admin(),
+                profile,
+                str(row.get("id") or secrets.token_hex(8)),
+                ip,
+                device_class,
+                request.headers.get("User-Agent", ""),
+            )
+            short_info = start_lockdown(
                 admin,
                 profile,
                 gateway="otp_zen",
@@ -720,9 +758,25 @@ def otp_verify():
             except Exception as exc:
                 current_app.logger.warning(f"otp_attempt_update_failed: {type(exc).__name__}")
             f_att.result()
+            f_risk.result()
+            # Phase C: evaluate unknown device/location + 8-keystroke-fail -> OTP correlation (+15)
+            evaluate_auth_context_and_correlations(
+                admin,
+                profile,
+                ip=ip,
+                user_agent=request.headers.get("User-Agent", ""),
+                device_class=device_class,
+                auth_event_id=f"otp_fail:{str(row.get('id') or secrets.token_hex(8))}",
+                method="otp_zen",
+                outcome="fail",
+            )
+            # Critical 3-hour risk lockdown outranks short OTP lockdown if score >= 80
+            eff_lock = resolve_active_account_lock(admin, user_id) or short_info
             return _lockdown_error_response(
-                lock_info,
-                "Incorrect OTP code. Security lockdown activated.",
+                eff_lock,
+                "Critical risk lockdown activated (3 hours)."
+                if eff_lock.get("kind") == "risk_critical"
+                else "Incorrect OTP code. Security lockdown activated.",
             )
 
         try:
@@ -811,6 +865,17 @@ def otp_verify():
 
     profile["last_login_at"] = now_iso
     invalidate_analytics_cache(user_id)
+    otp_rec = record_otp_success_signal(admin, profile, otp_id=str(row.get("id") or secrets.token_hex(8)))
+    evaluate_auth_context_and_correlations(
+        admin,
+        profile,
+        ip=ip,
+        user_agent=request.headers.get("User-Agent", ""),
+        device_class=device_class,
+        auth_event_id=f"otp_ok:{str(row.get('id') or secrets.token_hex(8))}",
+        method="otp_zen",
+        outcome="success",
+    )
     session_jwt, csrf_token = issue_session_tokens(profile, auth_method="otp_zen", via_backup=via_backup)
 
     acct_type = "sub" if is_sub_account(profile) else "main"
@@ -821,6 +886,11 @@ def otp_verify():
             {
                 "message": "OTP ZEN verification passed.",
                 "csrfToken": csrf_token,
+                "risk": {
+                    "score": otp_rec.get("score"),
+                    "band": otp_rec.get("band"),
+                    "delta": otp_rec.get("delta"),
+                },
                 "user": {
                     "id": profile["id"],
                     "username": profile["username"],

@@ -54,6 +54,10 @@ class Config:
     NOTIFY_ON_PASSWORD_CHANGED: bool = os.getenv("NOTIFY_ON_PASSWORD_CHANGED", "1") == "1"
     # Email confirmation toggle for Edit Profile metadata changes
     NOTIFY_ON_PROFILE_UPDATE: bool = os.getenv("NOTIFY_ON_PROFILE_UPDATE", "1") == "1"
+    # Friendly Risk Security Report emails when risk score increases meaningfully
+    NOTIFY_ON_RISK_INCREASE: bool = os.getenv("NOTIFY_ON_RISK_INCREASE", "1") == "1"
+    RISK_ALERT_MIN_DELTA: float = float(os.getenv("RISK_ALERT_MIN_DELTA", "4.0"))
+    RISK_ALERT_EMAIL_COOLDOWN_SECONDS: int = int(os.getenv("RISK_ALERT_EMAIL_COOLDOWN_SECONDS", "180"))
 
     # OTP ZEN & Mobile Device Policy Constants
     OTP_PEPPER: str = (os.getenv("OTP_PEPPER") or "").strip()
@@ -74,6 +78,71 @@ class Config:
     LOCKDOWN_SECONDS: int = 120            # Initial red-screen lockdown duration (2 minutes)
     LOCKDOWN_EXTENDED_SECONDS: int = 300   # Extended duration when user taps NO, NOT ME (5 minutes)
     LOCKDOWN_EMAIL_TOKEN_TTL: int = 900    # Single-use email decision token lifetime (15 minutes)
+
+    # Server-Authoritative Advanced Risk Analysis Engine (Phase A)
+    RISK_LOCKDOWN_SECONDS: int = int(os.getenv("RISK_LOCKDOWN_SECONDS", "10800"))  # Exact 3-hour critical risk lockdown
+    RISK_CRITICAL_THRESHOLD: float = float(os.getenv("RISK_CRITICAL_THRESHOLD", "80"))
+    RISK_POST_LOCKDOWN_SCORE: float = float(os.getenv("RISK_POST_LOCKDOWN_SCORE", "60"))
+    ADMIN_CAN_RELEASE_RISK_LOCKDOWN: bool = os.getenv("ADMIN_CAN_RELEASE_RISK_LOCKDOWN", "0") == "1"
+
+    RISK_BANDS: list[dict] = [
+        {"name": "LOW", "min": 0, "max": 19},
+        {"name": "MODERATE", "min": 20, "max": 39},
+        {"name": "ELEVATED", "min": 40, "max": 59},
+        {"name": "HIGH", "min": 60, "max": 79},
+        {"name": "CRITICAL", "min": 80, "max": 100},
+    ]
+
+    # Risk Scoring Weights & Caps (Section B)
+    RISK_KEYSTROKE_FAIL_POINTS: float = 4.0
+    RISK_KEYSTROKE_BURST_5_TO_8_POINTS: float = 6.0
+    RISK_KEYSTROKE_8TH_BONUS: float = 10.0
+    RISK_OTP_WRONG_POINTS: float = 15.0
+    RISK_OTP_EXPIRED_POINTS: float = 0.0
+    RISK_CLAMAV_MALWARE_POINTS: float = 30.0
+    RISK_CLAMAV_REPEAT_24H_POINTS: float = 40.0
+    RISK_CLAMAV_UNAVAILABLE_POINTS: float = 0.0
+    RISK_ABAC_ORDINARY_DENY_POINTS: float = 0.0
+    RISK_ABAC_SUSPICIOUS_BASE_POINTS: float = 5.0
+    RISK_ABAC_REPEATED_DENY_POINTS: float = 8.0
+    RISK_ABAC_FOREIGN_FILE_POINTS: float = 12.0
+    RISK_ABAC_BURST_BONUS: float = 10.0
+    RISK_WRONG_PASSWORD_POINTS: float = 1.0
+    RISK_WRONG_PASSWORD_CAP_PER_HOUR: float = 10.0
+
+    # Recovery & Decay Constants (Section B)
+    RISK_RECOVERY_KEYSTROKE_VERIFIED: float = -2.0
+    RISK_RECOVERY_OTP_VERIFIED: float = -3.0
+    RISK_RECOVERY_LOGIN_COMPLETE: float = -5.0
+    RISK_RECOVERY_CLEAN_SCAN: float = -0.5
+    RISK_RECOVERY_CLEAN_SCAN_DAILY_CAP: float = 3.0
+    RISK_RECOVERY_NORMAL_ACCESS: float = -0.5
+    RISK_RECOVERY_NORMAL_ACCESS_DAILY_CAP: float = 3.0
+    RISK_RECOVERY_TRUSTED_DEVICE: float = -1.0
+    RISK_TIME_DECAY_PER_24H: float = 3.0
+    RISK_RECOVERY_CAP_24H: float = 15.0
+    RISK_SERIOUS_HALF_LIFE_DAYS: float = 7.0
+    RISK_SUMMARY_CACHE_TTL_SECONDS: float = 8.0
+
+    # Risk Engine Phase B (Gemini AI Explanations — server-only key, PII redacted)
+    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    GEMINI_TIMEOUT_SECONDS: float = float(os.getenv("GEMINI_TIMEOUT_SECONDS", "4.5"))
+    GEMINI_EXPLAIN_CACHE_TTL_SECONDS: float = 300.0
+
+    # Risk Engine Phase C (IPinfo Geolocation, Device Memory & Multi-Signal Correlations)
+    IPINFO_TOKEN: str = os.getenv("IPINFO_TOKEN", "").strip()
+    IPINFO_TIMEOUT_SECONDS: float = float(os.getenv("IPINFO_TIMEOUT_SECONDS", "2.2"))
+    IPINFO_CACHE_TTL_SECONDS: float = 1800.0
+    RISK_TRUSTED_DEVICE_MIN_LOGINS: int = 1
+    RISK_CORRELATION_WINDOW_SECONDS: int = 1800
+    RISK_CONTEXT_UNKNOWN_DEVICE_SOLO_POINTS: float = 0.0
+    RISK_CONTEXT_UNUSUAL_LOCATION_SOLO_POINTS: float = 0.0
+    RISK_CONTEXT_FILE_ATTR_SOLO_POINTS: float = 0.0
+    RISK_CORR_KS8_THEN_OTP_POINTS: float = 15.0
+    RISK_CORR_UNKNOWN_DEV_UNUSUAL_LOC_POINTS: float = 8.0
+    RISK_CORR_MALWARE_THEN_UPLOAD_POINTS: float = 15.0
+    RISK_CORR_REPEATED_ABAC_SUSPICIOUS_POINTS: float = 10.0
 
     # Multi-Account / Sub-Account Policy (Main can manage up to MAX_SUB_ACCOUNTS children)
     MAX_SUB_ACCOUNTS: int = int(os.getenv("MAX_SUB_ACCOUNTS", "2"))

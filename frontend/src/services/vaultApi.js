@@ -245,8 +245,57 @@ export const vaultApi = {
     return apiRequest(`/api/security/scans/${encodeURIComponent(scanId)}`, { signal });
   },
 
-  getRiskSummary({ refresh = false, signal } = {}) {
-    const qs = refresh ? '?refresh=1' : '';
-    return apiRequest(`/api/risk/summary${qs}`, { signal });
+  getRiskSummary({
+    refresh = false,
+    sinceVersion = null,
+    source = '',
+    severity = '',
+    range = '',
+    q = '',
+    page = 1,
+    limit = 15,
+    filtered = false,
+    signal,
+  } = {}) {
+    const params = new URLSearchParams();
+    if (refresh) params.set('refresh', '1');
+    if (sinceVersion !== null && sinceVersion !== undefined) {
+      params.set('sinceVersion', String(sinceVersion));
+    }
+    if (source && source !== 'all') params.set('source', source);
+    if (severity && severity !== 'all') params.set('severity', severity);
+    if (range && range !== 'all') params.set('range', range);
+    if (q) params.set('q', q);
+    if (page > 1) params.set('page', String(page));
+    if (limit !== 15) params.set('limit', String(limit));
+    if (filtered) params.set('filtered', '1');
+    const qs = params.toString();
+    return apiRequest(qs ? `/api/risk/summary?${qs}` : '/api/risk/summary', { signal });
+  },
+
+  getRiskContext({ signal } = {}) {
+    return apiRequest('/api/risk/context', { signal });
+  },
+
+  explainRisk({ refresh = false, signal } = {}) {
+    return apiRequest('/api/risk/explain', {
+      method: 'POST',
+      csrf: true,
+      body: { refresh },
+      signal,
+    });
+  },
+
+  getAdminRiskOverview({ signal } = {}) {
+    return apiRequest('/api/risk/admin/overview', { signal });
+  },
+
+  testRiskEmail({ sendTest = true, signal } = {}) {
+    return apiRequest('/api/risk/mail-test', {
+      method: 'POST',
+      csrf: true,
+      body: { sendTest },
+      signal,
+    });
   },
 };

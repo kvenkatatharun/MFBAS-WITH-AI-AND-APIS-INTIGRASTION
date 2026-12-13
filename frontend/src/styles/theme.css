@@ -559,7 +559,10 @@ body.mfbas-tab-hidden .mfbas-breathing-dot,
 body.mfbas-tab-hidden .mfbas-ring-1,
 body.mfbas-tab-hidden .mfbas-ring-2,
 body.mfbas-tab-hidden .mfbas-ring-3,
-body.mfbas-tab-hidden .mfbas-ring-glow {
+body.mfbas-tab-hidden .mfbas-ring-glow,
+body.mfbas-tab-hidden .mfbas-tri-float,
+body.mfbas-tab-hidden .mfbas-tri-core-spin,
+body.mfbas-tab-hidden .mfbas-tri-beam {
   animation-play-state: paused !important;
 }
 
@@ -607,12 +610,80 @@ body.mfbas-tab-hidden .mfbas-ring-glow {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
 }
 
+@keyframes mfbasTriFloat {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -4px, 0);
+  }
+}
+
+@keyframes mfbasTriCoreSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes mfbasTriBeam {
+  from {
+    stroke-dashoffset: 380;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.mfbas-tri-float {
+  animation: mfbasTriFloat 4.2s ease-in-out infinite;
+  will-change: transform;
+}
+
+.mfbas-tri-core-spin {
+  animation: mfbasTriCoreSpin 22s linear infinite;
+  will-change: transform;
+}
+
+.mfbas-tri-beam {
+  stroke-dasharray: 42 148;
+  animation: mfbasTriBeam 4.8s linear infinite;
+}
+
+.mfbas-tri-node {
+  transition:
+    transform 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 200ms ease,
+    background-color 200ms ease,
+    opacity 200ms ease;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mfbas-tri-node:hover,
+  .mfbas-tri-node:focus-visible {
+    animation-play-state: paused;
+    transform: translate3d(0, -3px, 0) scale(1.055);
+  }
+}
+
+.mfbas-tri-node:active {
+  transform: scale(0.97);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mfbas-breathing-dot,
   .mfbas-violet-pulse,
   .mfbas-row-enter,
   .mfbas-content-fade,
-  .mfbas-hover-lift {
+  .mfbas-hover-lift,
+  .mfbas-tri-float,
+  .mfbas-tri-core-spin,
+  .mfbas-tri-beam {
     animation: none !important;
     transition: opacity 160ms ease !important;
     transform: none !important;

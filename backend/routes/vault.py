@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import io
 import logging
+import secrets
 from urllib.parse import quote
 import uuid
 
@@ -22,7 +23,18 @@ from services.import_sources import (
     get_staging_dir,
     remove_staging_file,
 )
-from services.lockdown import get_active_lockdown_for_user, serialize_lockdown_payload
+from services.lockdown import serialize_lockdown_payload
+from services.notify import run_mail_health_and_test
+from services.risk_ai import explain_risk_posture
+from services.risk_context import evaluate_vault_context_and_correlations, get_account_context_posture
+from services.risk_engine import (
+    get_admin_risk_overview,
+    get_managed_sub_accounts_risk,
+    get_risk_summary_snapshot,
+    query_filtered_risk_events,
+    record_abac_signal,
+    resolve_active_account_lock,
+)
 from services.policies import (
     evaluate_authorization,
     format_bytes,
@@ -137,7 +149,7 @@ def _has_active_lockdown(admin, user_id: str):
     """Avoids redundant lockdowns DB query when @auth_required already verified clean status in parallel."""
     if getattr(g, "active_lockdown_verified", False):
         return None
-    return get_active_lockdown_for_user(admin, user_id)
+    return resolve_active_account_lock(admin, user_id)
 
 
 def _async_audit(admin, **kwargs) -> None:
@@ -854,8 +866,31 @@ def _load_authorized_vault_file(admin, user: dict, file_id: str, action: str):
         }
     )
     if auth_eval["decision"] != "ALLOW":
+        client_ip = (request.remote_addr or "").strip() or "unknown"
+        device_class = classify_device(request)
+        is_foreign = auth_eval["reason_code"] == "OWNER_MISMATCH"
+        record_abac_signal(
+            admin,
+            user,
+            source_id=f"vault_{action}:{user['id']}:{valid_id}:{secrets.token_hex(6)}",
+            decision="DENY",
+            reason_code=auth_eval["reason_code"],
+            action=action,
+            is_foreign_target=is_foreign,
+            ip=client_ip,
+            device_class=device_class,
+        )
+        evaluate_vault_context_and_correlations(
+            admin,
+            user,
+            scan_id=f"vault_{action}_{valid_id}_{secrets.token_hex(4)}",
+            outcome="DENY",
+            is_suspicious_abac=True,
+            ip=client_ip,
+            device_class=device_class,
+        )
         # Return 404 on cross-user access so unauthorized IDs are never enumerable
-        if auth_eval["reason_code"] == "OWNER_MISMATCH":
+        if is_foreign:
             return None, _error(404, "FILE_NOT_FOUND", "File not found in your vault.")
         return None, _error(403, auth_eval["reason_code"], auth_eval["reason"])
 
@@ -972,6 +1007,16 @@ def download_vault_file(file_id: str):
         ip=client_ip,
         device_class=device_class,
         metadata={"filename": file_row.get("original_name")},
+    )
+    record_abac_signal(
+        admin,
+        user,
+        source_id=f"vault_dl:{file_row['id']}:{secrets.token_hex(6)}",
+        decision="ALLOW",
+        reason_code="DOWNLOAD_AUTHORIZED",
+        action="download",
+        ip=client_ip,
+        device_class=device_class,
     )
 
     provider = get_storage_provider(admin, provider_name=file_row.get("storage_provider"))
@@ -1278,6 +1323,19 @@ def evaluate_abac_decision():
         }
     )
 
+    if result.get("decision") != "ALLOW":
+        record_abac_signal(
+            admin,
+            user,
+            source_id=f"abac_eval:{user['id']}:{secrets.token_hex(6)}",
+            decision=result.get("decision") or "DENY",
+            reason_code=result.get("reason_code") or "DENY_ROLE_RULE",
+            action=action,
+            is_foreign_target=(owner_id != user["id"]),
+            ip=(request.remote_addr or "").strip() or "unknown",
+            device_class=classify_device(request),
+        )
+
     return jsonify({"evaluation": result, "riskSummary": risk_summary}), 200
 
 
@@ -1463,48 +1521,66 @@ def delete_all_scan_records():
 
 @vault_bp.get("/risk/summary")
 @auth_required(require_csrf=False)
+@limiter.limit("90 per minute")
 def get_risk_summary():
     user = g.current_user
     admin = get_admin_client()
     force_refresh = request.args.get("refresh") == "1"
-    if not force_refresh:
-        cached = get_cached_vault_read(user["id"], "risk_summary")
-        if cached is not None:
-            return jsonify(cached), 200
+    since_ver = request.args.get("sinceVersion", "").strip()
+    if_none_match = (request.headers.get("If-None-Match") or "").strip()
 
-    is_real_sb = type(admin).__module__.startswith("supabase")
+    source_f = (request.args.get("source") or "").strip()
+    severity_f = (request.args.get("severity") or "").strip()
+    range_f = (request.args.get("range") or "").strip()
+    query_f = (request.args.get("q") or "").strip()
+    page_raw = (request.args.get("page") or "1").strip()
+    limit_raw = (request.args.get("limit") or "15").strip()
+    page_num = int(page_raw) if page_raw.isdigit() else 1
+    limit_num = int(limit_raw) if limit_raw.isdigit() else 15
+    has_filters = any(
+        [
+            source_f and source_f.lower() != "all",
+            severity_f and severity_f.lower() != "all",
+            range_f and range_f.lower() != "all",
+            bool(query_f),
+            page_num > 1,
+        ]
+    )
 
-    def _db():
-        return get_admin_client() if is_real_sb else admin
+    snapshot = get_risk_summary_snapshot(
+        admin,
+        user["id"],
+        force_refresh=force_refresh,
+    )
+    cur_ver = int(snapshot.get("version") or 1)
+    etag = f'"risk-{user["id"]}-v{cur_ver}"'
 
-    def _q_events():
-        try:
-            return (
-                _db().table("vault_audit")
-                .select("id,action,target_type,decision,reason_code,device_class,created_at")
-                .eq("user_id", user["id"])
-                .order("created_at", desc=True)
-                .limit(10)
-                .execute()
-                .data
-                or []
+    # Fast 304 / minimal unchanged payload when version matches client cache (unfiltered polls only)
+    if not force_refresh and not has_filters and snapshot.get("initialized"):
+        if if_none_match and if_none_match == etag:
+            resp = make_response("", 304)
+            resp.headers["ETag"] = etag
+            resp.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+            return resp
+        if since_ver.isdigit() and int(since_ver) == cur_ver:
+            resp = make_response(
+                jsonify(
+                    {
+                        "unchanged": True,
+                        "version": cur_ver,
+                        "score": snapshot.get("score"),
+                        "band": snapshot.get("band"),
+                        "axes": snapshot.get("axes"),
+                        "lockdown": snapshot.get("lockdown"),
+                    }
+                ),
+                200,
             )
-        except Exception:
-            return []
+            resp.headers["ETag"] = etag
+            return resp
 
-    if is_real_sb:
-        f_risk = _VAULT_ROUTE_POOL.submit(
-            compute_user_risk_summary,
-            admin=_db(),
-            user=user,
-            auth_method=getattr(g, "auth_method", "keystroke"),
-            via_backup=bool(getattr(g, "signed_in_via_backup", False)),
-            device_class=classify_device(request),
-        )
-        f_events = _VAULT_ROUTE_POOL.submit(_q_events)
-        summary = f_risk.result()
-        events = f_events.result()
-    else:
+    if not snapshot.get("initialized"):
+        # Preserve contextual summary signals even before any ledger event exists
         summary = compute_user_risk_summary(
             admin=admin,
             user=user,
@@ -1512,8 +1588,101 @@ def get_risk_summary():
             via_backup=bool(getattr(g, "signed_in_via_backup", False)),
             device_class=classify_device(request),
         )
-        events = _q_events()
+        merged = {
+            **snapshot,
+            "score": summary.get("score", 0),
+            "scoreInt": int(round(float(summary.get("score") or 0))),
+            "level": summary.get("level", "Low"),
+            "decision": summary.get("decision", "ALLOW"),
+            "signals": summary.get("signals") or [],
+        }
+    else:
+        merged = snapshot
 
-    payload = {"risk": summary, "recentEvents": events}
-    set_cached_vault_read(user["id"], "risk_summary", payload)
-    return jsonify(payload), 200
+    filtered_ledger = None
+    if has_filters or request.args.get("filtered") == "1":
+        filtered_ledger = query_filtered_risk_events(
+            admin,
+            user["id"],
+            source=source_f or None,
+            severity=severity_f or None,
+            date_range=range_f or None,
+            query_text=query_f or None,
+            page=page_num,
+            limit=limit_num,
+        )
+
+    sub_accounts = (
+        get_managed_sub_accounts_risk(admin, user["id"])
+        if str(user.get("account_type") or "main").lower() != "sub" and request.args.get("includeSubs", "1") != "0"
+        else []
+    )
+
+    payload = {
+        "risk": merged,
+        "recentEvents": (filtered_ledger or {}).get("events") if filtered_ledger else (merged.get("recentEvents") or []),
+        "filteredLedger": filtered_ledger,
+        "subAccounts": sub_accounts,
+        "version": cur_ver,
+    }
+    resp = make_response(jsonify(payload), 200)
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+    return resp
+
+
+@vault_bp.get("/risk/context")
+@auth_required(require_csrf=False)
+@limiter.limit("60 per minute")
+def get_risk_context():
+    """Returns masked privacy-safe device memory, IPinfo country/region baseline, and correlations posture."""
+    user = g.current_user
+    admin = get_admin_client()
+    posture = get_account_context_posture(admin, user["id"])
+    return jsonify({"context": posture}), 200
+
+
+@vault_bp.post("/risk/explain")
+@auth_required(require_csrf=True)
+@limiter.limit("20 per hour")
+def explain_risk_endpoint():
+    """Generates PII-redacted Gemini AI risk explanation (cached per version, deterministic fallback offline)."""
+    user = g.current_user
+    admin = get_admin_client()
+    body = request.get_json(silent=True) or {}
+    force_refresh = bool(body.get("refresh"))
+
+    snapshot = get_risk_summary_snapshot(admin, user["id"], force_refresh=False)
+    posture = get_account_context_posture(admin, user["id"])
+    scope = f"role:{str(user.get('role') or 'USER').upper()}"
+    explanation = explain_risk_posture(
+        user["id"],
+        snapshot,
+        posture,
+        scope=scope,
+        force_refresh=force_refresh,
+    )
+    return jsonify({"explanation": explanation}), 200
+
+
+@vault_bp.get("/risk/admin/overview")
+@auth_required(require_csrf=False, roles=["ADMIN"])
+@limiter.limit("40 per minute")
+def admin_risk_overview():
+    """Strict ADMIN-only aggregate risk telemetry (returns 403 for USER, zero PII exposed)."""
+    admin = get_admin_client()
+    overview = get_admin_risk_overview(admin)
+    return jsonify({"overview": overview}), 200
+
+
+@vault_bp.post("/risk/mail-test")
+@auth_required(require_csrf=True)
+@limiter.limit("6 per hour")
+def risk_mail_test():
+    """Checks live Gmail SMTP/OAuth connectivity and sends a verification security report to the user's own inbox."""
+    user = g.current_user
+    body = request.get_json(silent=True) or {}
+    send_test = bool(body.get("sendTest", True))
+    diag = run_mail_health_and_test(user, send_test=send_test)
+    status = 200 if diag.get("smtpAuthOk") and (not send_test or diag.get("testDelivered")) else 502
+    return jsonify({"mail": diag}), status

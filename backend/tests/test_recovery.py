@@ -511,6 +511,7 @@ def test_recovery_limits_expiry_change_and_backup_inbox_remove(app_client, monke
         ).status_code
         == 200
     )
+    time.sleep(0.08)
 
     store["account_recovery"][0]["last_code_sent_at"] = (
         datetime.now(timezone.utc) - timedelta(seconds=35)

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AlertOctagon, Volume2 } from 'lucide-react';
-import { LOCKDOWN_EXTENDED_SECONDS, LOCKDOWN_SECONDS } from '../config/rules';
+import { LOCKDOWN_EXTENDED_SECONDS, LOCKDOWN_SECONDS, RISK_LOCKDOWN_SECONDS } from '../config/rules';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useSiren } from '../hooks/useSiren';
@@ -21,6 +21,12 @@ const DRIP_POSITIONS = [8, 22, 47, 68, 86];
 
 function formatMmSs(totalSec) {
   const safe = Math.max(0, Math.floor(totalSec));
+  if (safe >= 3600) {
+    const h = Math.floor(safe / 3600);
+    const m = Math.floor((safe % 3600) / 60);
+    const s = safe % 60;
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
   const m = Math.floor(safe / 60);
   const s = safe % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
@@ -95,8 +101,13 @@ export default function LockdownScreen() {
     if (!snap.active) return undefined;
 
     let active = true;
+    const isCriticalRisk = snap.kind === 'risk_critical' || snap.gateway === 'risk_engine';
     const totalMs =
-      (snap.extended ? LOCKDOWN_EXTENDED_SECONDS : LOCKDOWN_SECONDS) * 1000;
+      (isCriticalRisk
+        ? RISK_LOCKDOWN_SECONDS
+        : snap.extended
+          ? LOCKDOWN_EXTENDED_SECONDS
+          : LOCKDOWN_SECONDS) * 1000;
 
     const tick = () => {
       if (!active) return;
@@ -140,7 +151,7 @@ export default function LockdownScreen() {
       active = false;
       window.cancelAnimationFrame(rafId);
     };
-  }, [snap.active, snap.extended, snap.lockedUntilMs, snap.serverOffsetMs]);
+  }, [snap.active, snap.extended, snap.gateway, snap.kind, snap.lockedUntilMs, snap.serverOffsetMs]);
 
   // Tight system & navigation lock: Back (<-), Forward (->), Reload, Shortcuts, Scroll, Focus
   useEffect(() => {
@@ -309,7 +320,13 @@ export default function LockdownScreen() {
       <div className="relative z-20 mb-4 flex w-full max-w-xl items-center justify-between gap-3">
         <span className="inline-flex items-center gap-2 rounded-full border border-[#E8687A]/45 bg-[#2A050A]/80 px-3.5 py-1.5 text-[11px] font-semibold tracking-[0.14em] text-[#F5C2C9] uppercase">
           <span className="h-2 w-2 animate-pulse rounded-full bg-[#E84558]" aria-hidden="true" />
-          <span>{snap.gateway === 'otp_zen' ? 'OTP ZEN Trigger' : 'Keystroke Trigger'}</span>
+          <span>
+            {snap.kind === 'risk_critical' || snap.gateway === 'risk_engine'
+              ? 'Critical Risk Engine'
+              : snap.gateway === 'otp_zen'
+                ? 'OTP ZEN Trigger'
+                : 'Keystroke Trigger'}
+          </span>
         </span>
 
         <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E8687A]/45 bg-[#2A050A]/85 px-3.5 py-1.5 text-[11px] font-semibold tracking-[0.12em] text-[#F5C2C9] uppercase">
@@ -345,7 +362,9 @@ export default function LockdownScreen() {
         </div>
 
         <p id="lockdown-desc" className="mt-2 text-sm font-medium text-[#F5C2C9] sm:text-base">
-          Too many login attempts detected
+          {snap.kind === 'risk_critical' || snap.gateway === 'risk_engine'
+            ? snap.reason || 'Critical risk score reached (80+) — 3-hour automatic lockdown'
+            : 'Too many login attempts detected'}
         </p>
 
         {/* Huge Countdown mm:ss + Draining Thin Ring */}
@@ -379,17 +398,34 @@ export default function LockdownScreen() {
           <div className="absolute inset-0 flex flex-col items-center justify-center">
             <span
               ref={timerTextRef}
-              className="font-mono text-4xl font-extrabold tracking-tight text-[#F5F3FA] sm:text-5xl"
+              className={`font-mono font-extrabold tracking-tight text-[#F5F3FA] ${
+                snap.kind === 'risk_critical' || getRemainingMs() >= 3_600_000
+                  ? 'text-3xl sm:text-4xl'
+                  : 'text-4xl sm:text-5xl'
+              }`}
             >
               {formatMmSs(getRemainingMs() / 1000)}
             </span>
             <span className="mt-1 text-[10px] font-semibold tracking-[0.18em] text-[#F0A3B0] uppercase">
-              {snap.extended ? 'Extended Lock' : 'Time Remaining'}
+              {snap.kind === 'risk_critical'
+                ? '3-Hour Risk Lock'
+                : snap.extended
+                  ? 'Extended Lock'
+                  : 'Time Remaining'}
             </span>
           </div>
         </div>
 
-        {snap.extended ? (
+        {snap.kind === 'risk_critical' || snap.gateway === 'risk_engine' ? (
+          <div className="w-full rounded-xl border border-[#E8687A]/45 bg-[#3A0A12]/80 px-4 py-3 text-sm text-[#F5F3FA]">
+            <p className="font-semibold text-[#F5C2C9]">3-Hour Critical Risk Lockdown</p>
+            <p className="mt-1 text-xs text-[#F2DCE2]/90">
+              All sessions for this account were revoked. For security,{' '}
+              <strong>IT&apos;S ME</strong> verification cannot clear a 3-hour risk engine lockdown
+              early — access restores automatically at score 60 when the timer ends.
+            </p>
+          </div>
+        ) : snap.extended ? (
           <div className="w-full rounded-xl border border-[#E8687A]/45 bg-[#3A0A12]/80 px-4 py-3 text-sm text-[#F5F3FA]">
             <p className="font-semibold text-[#F5C2C9]">Extended to 5 minutes</p>
             <p className="mt-1 text-xs text-[#F2DCE2]/90">

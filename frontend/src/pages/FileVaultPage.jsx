@@ -27,6 +27,7 @@ import { VAULT_CATEGORY_CHIPS } from '../config/rules';
 import { useToast } from '../context/ToastContext';
 import { useDashboardChrome } from '../hooks/useDashboardChrome';
 import { vaultApi } from '../services/vaultApi';
+import { refreshRiskSummary } from '../utils/riskStore';
 
 const CATEGORY_ICON = {
   images: ImageIcon,
@@ -184,6 +185,7 @@ export default function FileVaultPage() {
     try {
       const dlRes = await vaultApi.downloadFile(file.id, file.originalName || file.sanitizedName);
       showToast(`Downloaded ${dlRes?.filename || file.originalName}.`, 'success');
+      void refreshRiskSummary({ force: true });
     } catch (err) {
       showToast(err?.message || 'Download blocked or unavailable.', 'error');
     } finally {
@@ -200,6 +202,7 @@ export default function FileVaultPage() {
       setDeleteTarget(null);
       if (previewTarget?.id === deleteTarget.id) setPreviewTarget(null);
       void loadVaultData({ silent: true });
+      void refreshRiskSummary({ force: true });
     } catch (err) {
       showToast(err?.message || 'Could not delete file.', 'error');
     } finally {

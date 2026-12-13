@@ -1,4 +1,4 @@
-import { createContext, memo, useCallback, useContext, useMemo, useRef, useState } from 'react';
+import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Info, ShieldAlert, X } from 'lucide-react';
 
 const ToastContext = createContext(null);
@@ -70,6 +70,18 @@ export function ToastProvider({ children }) {
   );
 
   const value = useMemo(() => ({ showToast, dismiss }), [dismiss, showToast]);
+
+  // Listen for live Phase A Risk Score delta events emitted by riskStore
+  useEffect(() => {
+    const handleRiskDelta = (event) => {
+      const detail = event?.detail;
+      if (detail?.message) {
+        showToast(detail.message, detail.type || 'info');
+      }
+    };
+    window.addEventListener('mfbas:risk-delta', handleRiskDelta);
+    return () => window.removeEventListener('mfbas:risk-delta', handleRiskDelta);
+  }, [showToast]);
 
   return (
     <ToastContext.Provider value={value}>

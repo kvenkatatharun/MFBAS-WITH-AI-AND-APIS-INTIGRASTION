@@ -32,6 +32,7 @@ const Login = lazy(() => import('./pages/Login'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const FileVaultPage = lazy(() => import('./pages/FileVaultPage'));
 const AbacPolicyEnginePage = lazy(() => import('./pages/AbacPolicyEnginePage'));
+const RiskAnalysisPage = lazy(() => import('./pages/RiskAnalysisPage'));
 const ResetPassword = lazy(() => import('./pages/ResetPassword'));
 const LockdownScreen = lazy(() => import('./components/LockdownScreen'));
 const LockdownDecidePage = lazy(() => import('./pages/LockdownDecidePage'));
@@ -239,6 +240,14 @@ export default function App() {
                   element={
                     <ProtectedRoute>
                       <AbacPolicyEnginePage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="dashboard/risk"
+                  element={
+                    <ProtectedRoute>
+                      <RiskAnalysisPage />
                     </ProtectedRoute>
                   }
                 />

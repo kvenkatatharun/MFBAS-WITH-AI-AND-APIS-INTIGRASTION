@@ -12,10 +12,16 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from config import Config  # noqa: E402
 from app import create_app  # noqa: E402
+from services import notify  # noqa: E402
+from services.risk_engine import clear_all_risk_caches, set_clock_for_tests  # noqa: E402
 
 
 @pytest.fixture
 def app_client(monkeypatch):
+    clear_all_risk_caches()
+    set_clock_for_tests(None)
+    notify._LAST_RISK_SENT.clear()
+    notify._LAST_LOGIN_SENT.clear()
     monkeypatch.setattr(Config, "JWT_SECRET", "pytest-jwt-secret-key-at-least-32-chars")
     monkeypatch.setattr(
         Config,
@@ -29,3 +35,7 @@ def app_client(monkeypatch):
     app.config["TESTING"] = True
     with app.test_client() as client:
         yield client
+    clear_all_risk_caches()
+    set_clock_for_tests(None)
+    notify._LAST_RISK_SENT.clear()
+    notify._LAST_LOGIN_SENT.clear()

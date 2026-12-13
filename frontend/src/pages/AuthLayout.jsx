@@ -4,6 +4,7 @@ import { ArrowLeft, LayoutDashboard, Lock, LogIn, Shield, UserPlus } from 'lucid
 import AuthTransition from '../components/AuthTransition';
 import { WebGLFallbackBackground } from '../components/CanvasErrorBoundary';
 import DeviceNotice from '../components/DeviceNotice';
+import RiskStatusBlock from '../components/RiskStatusBlock';
 import UserAvatar from '../components/UserAvatar'; // Sidebar avatar badge (email-free UI)
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -175,6 +176,7 @@ export default function AuthLayout() {
             )}
           </div>
 
+          <RiskStatusBlock variant="sidebar" isAuthenticated={isAuthenticated} />
           <DeviceNotice variant="sidebar" />
         </aside>
         )}
@@ -207,6 +209,7 @@ export default function AuthLayout() {
         aria-label="Mobile auth tabs"
         className="glass glass-strong fixed inset-x-3 bottom-3 z-40 rounded-2xl p-2 md:hidden"
       >
+        <RiskStatusBlock variant="mobile" isAuthenticated={isAuthenticated} />
         <div className="relative grid grid-cols-3 items-center">
           <div
             aria-hidden="true"

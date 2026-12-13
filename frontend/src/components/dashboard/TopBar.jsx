@@ -1,6 +1,7 @@
 import { memo } from 'react';
 import { Link, NavLink } from 'react-router-dom';
 import { ArrowLeft, LayoutDashboard, Loader2, LogIn, LogOut, Shield, ShieldCheck, UserPlus } from 'lucide-react';
+import RiskStatusBlock from '../RiskStatusBlock';
 import UserAvatar from '../UserAvatar';
 
 /**
@@ -75,8 +76,12 @@ const TopBar = memo(function TopBar({
         </nav>
       </div>
 
-      {/* Right: Session Pill + Sign Out / Return to Primary */}
+      {/* Right: Live Risk Pill + Session Pill + Sign Out / Return to Primary */}
       <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+        <RiskStatusBlock
+          variant="topbar"
+          isAuthenticated={Boolean(profile?.id || profile?.username)}
+        />
         <div className="glass-tile flex items-center gap-2 rounded-full px-2.5 py-1.5">
           <UserAvatar src={avatarUrl} username={profile?.username} size="sm" />
           <div className="hidden min-w-0 sm:block">

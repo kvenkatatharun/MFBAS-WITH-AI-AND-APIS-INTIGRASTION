@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { authApi, setCsrfToken } from '../services/authApi';
 import { supabase } from '../services/supabaseClient';
 import { activateLockdownFromResponse } from '../utils/lockdownStore';
+import { clearRiskStore, setRiskAccountId } from '../utils/riskStore';
 
 const AuthContext = createContext(null);
 const AVATAR_CACHE_TTL_MS = 255_000; // Proactive auto-refresh at 4m15s (before 5m expiry)
@@ -26,6 +27,11 @@ export function AuthProvider({ children }) {
 
   const userId = user?.id || null;
   const userAvatarPath = user?.avatarPath;
+
+  // Keep single background Risk Engine poller synced strictly to the active authenticated account
+  useEffect(() => {
+    setRiskAccountId(userId);
+  }, [userId]);
 
   const refreshAuth = useCallback(async () => {
     try {
@@ -168,6 +174,7 @@ export function AuthProvider({ children }) {
 
   // Synchronous local cache/session state reset used by optimistic logout & delete account
   const clearLocalAuth = useCallback(() => {
+    clearRiskStore();
     setExitingAuth(true);
     setUser(null);
     setAvatarState({ userId: null, url: null, loaded: false, fetchedAt: 0 });

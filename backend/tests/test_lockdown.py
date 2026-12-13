@@ -103,9 +103,9 @@ def test_keystroke_8_post_password_fails_trigger_lockdown_and_reset_on_success(a
     def next_nonce():
         return app_client.get("/api/auth/challenge").get_json()["challengeNonce"]
 
-    # 1. Wrong password attempts NEVER trigger lockdown
+    # 1. Wrong password attempts NEVER trigger lockdown (2 bad pw keeps cumulative risk < 80 for short lock test)
     monkeypatch.setattr(auth_routes, "verify_user_password", lambda _e, _p: False)
-    for _ in range(4):
+    for _ in range(2):
         bad_pw = app_client.post(
             "/api/auth/login",
             json={

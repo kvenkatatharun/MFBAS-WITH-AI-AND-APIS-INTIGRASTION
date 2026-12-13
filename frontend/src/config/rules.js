@@ -34,6 +34,27 @@ export const LOCKDOWN_KEYSTROKE_FAILS = 8;
 export const LOCKDOWN_SECONDS = 120;
 export const LOCKDOWN_EXTENDED_SECONDS = 300;
 export const LOCKDOWN_EMAIL_TOKEN_TTL = 900;
+// Server-Authoritative Critical Risk Engine Constants (Phase A)
+export const RISK_LOCKDOWN_SECONDS = 10800; // 3 hours
+export const RISK_CRITICAL_THRESHOLD = 80;
+export const RISK_POST_LOCKDOWN_SCORE = 60;
+export const RISK_POLL_INTERVAL_MS = 9000;
+
+export const RISK_BANDS = [
+  { key: 'LOW', label: 'Low', min: 0, max: 19, text: 'text-[#DCD3FA]', bg: 'bg-[#2A1B4E]/75', border: 'border-[#B9A7E8]/40', bar: '#957CE0' },
+  { key: 'MODERATE', label: 'Moderate', min: 20, max: 39, text: 'text-[#E7DDFC]', bg: 'bg-[#362266]/78', border: 'border-[#B9A7E8]/50', bar: '#B9A7E8' },
+  { key: 'ELEVATED', label: 'Elevated', min: 40, max: 59, text: 'text-[#F0DFEE]', bg: 'bg-[#46254E]/80', border: 'border-[#D19EC0]/50', bar: '#D19EC0' },
+  { key: 'HIGH', label: 'High', min: 60, max: 79, text: 'text-[#F3CBD9]', bg: 'bg-[#54223B]/82', border: 'border-[#C4738E]/55', bar: '#C4738E' },
+  { key: 'CRITICAL', label: 'Critical', min: 80, max: 100, text: 'text-[#F7CDD7]', bg: 'bg-[#63192D]/88', border: 'border-[#E08498]/65', bar: '#D95D75' },
+];
+
+export function getRiskBandMeta(score = 0) {
+  const num = Number.isFinite(Number(score)) ? Number(score) : 0;
+  for (let i = RISK_BANDS.length - 1; i >= 0; i -= 1) {
+    if (num >= RISK_BANDS[i].min) return RISK_BANDS[i];
+  }
+  return RISK_BANDS[0];
+}
 export const SIREN_VOLUME = 0.35;
 export const SIREN_PRESET = 'wail'; // 'wail' | 'hilo'
 export const ALLOW_MUTE = false; // Continuous emergency siren cannot be paused/muted until lockdown ends
@@ -91,6 +112,7 @@ const ALLOWED_NEXT_PATHS = new Set([
   '/auth/dashboard',
   '/auth/dashboard/vault',
   '/auth/dashboard/abac',
+  '/auth/dashboard/risk',
   '/auth/login',
   '/auth/register',
 ]);

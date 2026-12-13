@@ -25,17 +25,28 @@ from services.email_templates import (
     build_recovery_code_email,
     build_recovery_status_alert_email,
     build_register_email,
+    build_mail_test_email,
+    build_risk_increase_email,
+    build_risk_lockdown_email,
     build_sub_account_added_notice_email,
     build_sub_account_created_email,
     build_sub_account_deleted_notice_email,
 )
-from services.mailer import is_mail_configured, send_email, warm_mail_transport
+from services.mailer import (
+    _get_gmail_access_token,
+    _open_smtp_connection,
+    is_mail_configured,
+    send_email,
+    warm_mail_transport,
+)
 
 logger = logging.getLogger("mfbas.notify")
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mfbas-mail")
 _COOLDOWN_LOCK = threading.Lock()
 _LAST_LOGIN_SENT: dict[str, float] = {}
+_RISK_ALERT_LOCK = threading.Lock()
+_LAST_RISK_SENT: dict[str, tuple[float, str]] = {}
 
 # Ephemeral OTP email delivery tracker keyed by normalized identifier/user_id (no OTP/email values stored)
 _OTP_STATUS_LOCK = threading.Lock()
@@ -382,6 +393,133 @@ def send_lockdown_email(user: dict, ctx: dict | None = None) -> bool:
         return ok1 or ok2
     subject, html_body, text_body = build_lockdown_email(user, base_ctx)
     return _enqueue("security_lockdown", recipient, subject, html_body, text_body)
+
+
+def send_risk_lockdown_email(user: dict, ctx: dict | None = None) -> bool:
+    """Dispatches 3-hour Critical Risk Lockdown security alert to primary & verified backup inbox."""
+    recipient = user.get("email")
+    if not recipient or not is_mail_configured():
+        return False
+    backup_email = _resolve_backup_email_best_effort(user, ctx)
+    base_ctx = dict(ctx or {})
+    if backup_email and backup_email.lower() != recipient.lower():
+        s1, h1, t1 = build_risk_lockdown_email(
+            user, {**base_ctx, "copy_notice": f"Alert also sent to backup {_mask_addr(backup_email)}"}
+        )
+        s2, h2, t2 = build_risk_lockdown_email(
+            user, {**base_ctx, "copy_notice": f"Primary inbox: {_mask_addr(recipient)}"}
+        )
+        ok1 = _enqueue("risk_lockdown_primary", recipient, s1, h1, t1)
+        ok2 = _enqueue("risk_lockdown_backup", backup_email, s2, h2, t2)
+        return ok1 or ok2
+    subject, html_body, text_body = build_risk_lockdown_email(user, base_ctx)
+    return _enqueue("risk_lockdown", recipient, subject, html_body, text_body)
+
+
+def _allow_risk_increase_email(user_key: str, band: str, previous_band: str | None = None) -> bool:
+    """
+    Prevents alert floods within RISK_ALERT_EMAIL_COOLDOWN_SECONDS while IMMEDIATELY allowing
+    alerts when an escalation crosses into a higher severity band (e.g. LOW -> MODERATE -> HIGH).
+    """
+    now = time.monotonic()
+    cooldown = max(0, int(Config.RISK_ALERT_EMAIL_COOLDOWN_SECONDS))
+    band_norm = str(band or "LOW").upper()
+    prev_norm = str(previous_band or "").upper()
+    escalated_band = bool(prev_norm and prev_norm != band_norm)
+
+    with _RISK_ALERT_LOCK:
+        stale = [k for k, (ts, _b) in _LAST_RISK_SENT.items() if now - ts > max(300, cooldown * 5)]
+        for k in stale:
+            del _LAST_RISK_SENT[k]
+
+        entry = _LAST_RISK_SENT.get(user_key)
+        if entry is not None:
+            last_ts, last_band = entry
+            if not escalated_band and last_band == band_norm and (now - last_ts) < cooldown:
+                return False
+        _LAST_RISK_SENT[user_key] = (now, band_norm)
+        return True
+
+
+def send_risk_increase_email(user: dict, ctx: dict | None = None) -> bool:
+    """
+    Sends a friendly MFBAS Risk Report + remediation guidance email asynchronously to both
+    primary & verified backup Gmail inboxes whenever score rises above RISK_ALERT_MIN_DELTA.
+    """
+    if not Config.NOTIFY_ON_RISK_INCREASE:
+        return False
+    recipient = user.get("email")
+    if not recipient or not is_mail_configured():
+        return False
+
+    info = ctx or {}
+    user_key = str(user.get("id") or recipient).lower()
+    if not _allow_risk_increase_email(user_key, str(info.get("band") or ""), info.get("previous_band")):
+        return False
+
+    backup_email = _resolve_backup_email_best_effort(user, ctx)
+    base_ctx = dict(info)
+    if backup_email and backup_email.lower() != recipient.lower():
+        s1, h1, t1 = build_risk_increase_email(
+            user, {**base_ctx, "copy_notice": f"Report also sent to backup {_mask_addr(backup_email)}"}
+        )
+        s2, h2, t2 = build_risk_increase_email(
+            user, {**base_ctx, "copy_notice": f"Primary inbox: {_mask_addr(recipient)}"}
+        )
+        ok1 = _enqueue("risk_increase_report_primary", recipient, s1, h1, t1)
+        ok2 = _enqueue("risk_increase_report_backup", backup_email, s2, h2, t2)
+        return ok1 or ok2
+
+    subject, html_body, text_body = build_risk_increase_email(user, base_ctx)
+    return _enqueue("risk_increase_report", recipient, subject, html_body, text_body)
+
+
+def run_mail_health_and_test(user: dict, send_test: bool = False) -> dict[str, object]:
+    """
+    Performs live synchronous Gmail diagnostic (and optional test email delivery to the signed-in user's inbox)
+    returning non-sensitive delivery diagnostics without ever exposing passwords or OAuth secrets.
+    """
+    configured = is_mail_configured()
+    sender_masked = _mask_addr(Config.GMAIL_EMAIL)
+    recipient = str(user.get("email") or "").strip()
+    result: dict[str, object] = {
+        "configured": configured,
+        "transport": Config.MAIL_TRANSPORT,
+        "senderMasked": sender_masked,
+        "recipientMasked": _mask_addr(recipient),
+        "smtpAuthOk": False,
+        "testDelivered": False,
+        "latencyMs": 0.0,
+        "error": "",
+    }
+    if not configured or not recipient:
+        result["error"] = "GMAIL_NOT_CONFIGURED" if not configured else "NO_USER_EMAIL"
+        return result
+
+    t0 = time.perf_counter()
+    try:
+        if send_test:
+            subject, html_body, text_body = build_mail_test_email(user)
+            send_email(recipient, subject, html_body, text_body)
+            result["smtpAuthOk"] = True
+            result["testDelivered"] = True
+        else:
+            if Config.MAIL_TRANSPORT == "gmail_api":
+                _get_gmail_access_token()
+            else:
+                conn = _open_smtp_connection()
+                try:
+                    conn.noop()
+                finally:
+                    try:
+                        conn.quit()
+                    except Exception:
+                        pass
+            result["smtpAuthOk"] = True
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+    result["latencyMs"] = round((time.perf_counter() - t0) * 1000.0, 1)
+    return result
 
 
 def send_forgot_password_dual_email(

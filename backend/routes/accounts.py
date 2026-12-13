@@ -44,6 +44,7 @@ from services.accounts import (
 from services.crypto import validate_password_strength
 from services.device import classify_device, format_attempt_reason
 from services.lockdown import get_active_lockdown_for_user, serialize_lockdown_payload
+from services.risk_engine import resolve_active_account_lock
 from services.supabase_client import (
     classify_supabase_error,
     get_admin_client,
@@ -361,11 +362,11 @@ def return_to_primary():
         )
         return _error(status, code, msg)
 
-    active_lock = get_active_lockdown_for_user(admin, parent["id"])
+    active_lock = resolve_active_account_lock(admin, parent["id"])
     if active_lock:
         revoke_session_token(request.cookies.get(Config.SESSION_COOKIE_NAME))
         resp = _lockdown_error_response(
-            serialize_lockdown_payload(active_lock),
+            active_lock,
             "Primary account is under Security Lockdown.",
         )
         _clear_session_cookies(resp)

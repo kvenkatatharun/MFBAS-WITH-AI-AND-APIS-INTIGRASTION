@@ -31,6 +31,8 @@ from services.policies import (
     evaluate_size_and_quota,
 )
 from services.supabase_client import get_admin_client
+from services.risk_context import evaluate_vault_context_and_correlations
+from services.risk_engine import record_abac_signal, record_clamav_scan_signal
 from services.vault_storage import get_storage_provider
 
 logger = logging.getLogger("mfbas.vault_pipeline")
@@ -507,6 +509,39 @@ def _evaluate_single_staged_file(
     policies.append(p2)
     _mark_stage(stages, "policy_02_malware", p2["status"], p2["reason_code"])
 
+    p2_meta = p2.get("details") or {}
+    p2_rc = str(p2.get("reason_code") or "")
+    p2_clam_st = str(p2_meta.get("clamav_status") or "").upper()
+    if p2_rc == "MALWARE_DETECTED":
+        record_clamav_scan_signal(
+            admin,
+            user,
+            scan_id=scan_id,
+            outcome="malware",
+            threat_name=p2_meta.get("threat"),
+            ip=client_ip,
+            device_class=device_class,
+        )
+    elif p2_clam_st == "UNAVAILABLE" or p2_rc in ("SCANNER_UNAVAILABLE", "SCAN_TIMEOUT", "SCAN_ERROR"):
+        # Scanner unavailability is a system health event (+0 risk, never penalized as malware)
+        record_clamav_scan_signal(
+            admin,
+            user,
+            scan_id=scan_id,
+            outcome="unavailable",
+            ip=client_ip,
+            device_class=device_class,
+        )
+    else:
+        record_clamav_scan_signal(
+            admin,
+            user,
+            scan_id=scan_id,
+            outcome="clean",
+            ip=client_ip,
+            device_class=device_class,
+        )
+
     # Policy 06: Contextual Real Risk Evaluation (reuses parallel batch telemetry when available)
     p4_details = p4.get("details") or {}
     p6 = evaluate_risk_policy(
@@ -548,6 +583,54 @@ def _evaluate_single_staged_file(
 
     overall = _combine_decisions(policies)
     _mark_stage(stages, "final_decision", "DONE", overall)
+
+    if overall == "ALLOW":
+        record_abac_signal(
+            admin,
+            user,
+            source_id=f"scan_allow:{scan_id}",
+            decision="ALLOW",
+            reason_code="ALL_POLICIES_PASSED",
+            action="import",
+            ip=client_ip,
+            device_class=device_class,
+        )
+    elif p5.get("decision") == "DENY":
+        record_abac_signal(
+            admin,
+            user,
+            source_id=f"scan_p5:{scan_id}",
+            decision="DENY",
+            reason_code=p5.get("reason_code") or "DENY_ROLE_RULE",
+            action="import",
+            ip=client_ip,
+            device_class=device_class,
+        )
+    elif p1.get("decision") == "DENY" or p3.get("decision") == "DENY":
+        ord_rc = p1.get("reason_code") if p1.get("decision") == "DENY" else p3.get("reason_code")
+        record_abac_signal(
+            admin,
+            user,
+            source_id=f"scan_ord:{scan_id}",
+            decision="DENY",
+            reason_code=ord_rc or "ORDINARY_DENY",
+            action="import",
+            ip=client_ip,
+            device_class=device_class,
+        )
+
+    # Phase C: evaluate malware->repeat-upload (+15), repeated-ABAC->suspicious-access (+10), and 0-pt file metadata
+    evaluate_vault_context_and_correlations(
+        admin,
+        user,
+        scan_id=scan_id,
+        outcome=overall,
+        file_size=int(staged.get("size_bytes") or 0),
+        category=category,
+        is_suspicious_abac=(p5.get("decision") == "DENY"),
+        ip=client_ip,
+        device_class=device_class,
+    )
 
     p2_details = p2.get("details") or {}
     scan_patch = {

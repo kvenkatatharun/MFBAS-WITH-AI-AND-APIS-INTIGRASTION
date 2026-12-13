@@ -58,3 +58,27 @@ export function getVaultPermissions(profile) {
     canDownloadAnyUserFile: false, // Strict privacy boundary mirrored on backend
   };
 }
+
+/**
+ * Centralized Phase B & C Risk Analysis Engine Permissions across USER and ADMIN phases.
+ * UI mounts once; role differences remain strictly isolated here and mirrored on backend.
+ */
+export function getRiskPermissions(profile) {
+  const role = String(profile?.role || 'USER').toUpperCase();
+  const accountType = String(profile?.accountType || profile?.account_type || 'main').toLowerCase();
+  const isMain = accountType !== 'sub';
+  const isAdmin = role === 'ADMIN';
+
+  return {
+    role,
+    accountType: isMain ? 'main' : 'sub',
+    isMain,
+    isAdmin,
+    canAccessRiskDashboard: true,
+    canExplainRiskWithAI: true,
+    canViewContextPosture: true,
+    canViewManagedSubAccountsRisk: isMain,
+    canViewOrgAdminRiskOverview: isAdmin,
+    canAdminReleaseRiskLockdown: false, // Mirrored by Config.ADMIN_CAN_RELEASE_RISK_LOCKDOWN = False
+  };
+}

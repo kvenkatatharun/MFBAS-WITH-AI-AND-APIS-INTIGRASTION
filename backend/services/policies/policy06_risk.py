@@ -10,6 +10,7 @@ import logging
 import time
 
 from config import Config
+from services.risk_engine import get_risk_summary_snapshot
 from services.supabase_client import get_admin_client
 
 logger = logging.getLogger("mfbas.policy06_risk")
@@ -63,6 +64,58 @@ def compute_user_risk_summary(
                     "detail": "Security telemetry context unavailable; review required before admission.",
                 }
             ],
+        }
+
+    # Check persistent Risk Engine ledger first; add content flags cleanly without double-counting old logs
+    persisted = None
+    try:
+        persisted = get_risk_summary_snapshot(admin, user_id, now=now)
+    except Exception:
+        persisted = None
+
+    if persisted and persisted.get("initialized") and persisted.get("score") is not None:
+        base_score = float(persisted["score"])
+        signals = list(persisted.get("signals") or [])
+        flags = content_flags or {}
+        extra_pts = 0.0
+        if flags.get("embedded_files"):
+            extra_pts += 12
+            signals.append({"signal": "PDF_EMBEDDED_FILES", "points": 12, "detail": "PDF contains embedded sub-attachments."})
+        if flags.get("encrypted_entries"):
+            extra_pts += 15
+            signals.append({"signal": "ENCRYPTED_ARCHIVE_MEMBERS", "points": 15, "detail": "Archive contains encrypted entries unreadable to scanners."})
+        if flags.get("is_duplicate"):
+            extra_pts += 6
+            signals.append({"signal": "DUPLICATE_SHA256", "points": 6, "detail": "Exact content duplicate of an existing vault file."})
+
+        clamped = int(max(0, min(100, round(base_score + extra_pts))))
+        level = _score_to_level(clamped)
+        if clamped >= Config.RISK_DENY_MIN:
+            decision = "DENY"
+        elif clamped >= Config.RISK_QUARANTINE_MIN:
+            decision = "QUARANTINE"
+        else:
+            decision = "ALLOW"
+
+        return {
+            "telemetryAvailable": True,
+            "score": clamped,
+            "level": level,
+            "band": persisted.get("band"),
+            "version": persisted.get("version"),
+            "delta": persisted.get("delta"),
+            "latestChange": persisted.get("latestChange"),
+            "lockdown": persisted.get("lockdown"),
+            "recentEvents": persisted.get("recentEvents") or [],
+            "decision": decision,
+            "signals": signals,
+            "thresholds": {
+                "lowMax": Config.RISK_LOW_MAX,
+                "mediumMax": Config.RISK_MEDIUM_MAX,
+                "quarantineMin": Config.RISK_QUARANTINE_MIN,
+                "denyMin": Config.RISK_DENY_MIN,
+            },
+            "computedAt": now.isoformat(),
         }
 
     signals: list[dict] = []

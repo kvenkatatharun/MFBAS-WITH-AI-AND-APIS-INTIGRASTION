@@ -215,6 +215,25 @@ def render_email(
                 f'<tr><td style="padding:12px 16px;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0">{rows_html}</table></td></tr>'
                 '</table>'
             )
+        elif kind == "tips_card":
+            heading = _esc(block.get("title", "How to Lower Risk & Keep Your Data Safe"))
+            items = block.get("items") or []
+            li_html = "".join(
+                f'<tr><td valign="top" style="padding:4px 8px 4px 0;color:#B9A7E8;font-size:13px;">&#10003;</td>'
+                f'<td style="padding:4px 0;color:#F5F3FA;font-size:13px;line-height:1.5;">{_esc(it)}</td></tr>'
+                for it in items
+            )
+            rendered_blocks.append(
+                '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+                'style="margin:14px 0 16px 0;background-color:#1A1230;border:1px solid #6B4FBB;border-radius:12px;">'
+                '<tr><td style="padding:14px 16px;">'
+                f'<div style="font-size:11px;font-weight:700;letter-spacing:1.4px;text-transform:uppercase;color:#B9A7E8;margin-bottom:8px;">{heading}</div>'
+                f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0">{li_html}</table>'
+                '</td></tr></table>'
+            )
+            text_parts.append(f"\n{block.get('title', 'How to Lower Risk & Keep Your Data Safe')}:")
+            for it in items:
+                text_parts.append(f"* {it}")
         elif kind == "button":
             btn_label = _esc(block["text"])
             btn_url = _esc(block["url"])
@@ -981,4 +1000,167 @@ def build_recovery_status_alert_email(
         {"type": "button", "text": "Reset Password", "url": f"{Config.FRONTEND_URL}/auth/login?forgot=1"},
     ]
     html_body, text_body = render_email(subject, blocks, include_about=False, show_dashboard_button=True)
+    return subject, html_body, text_body
+
+
+def build_risk_lockdown_email(user: dict, ctx: dict | None = None) -> tuple[str, str, str]:
+    """
+    Critical Risk Lockdown security alert sent to primary & verified backup inboxes
+    when an account reaches score >= 80 and enters the 3-hour server-enforced lockdown.
+    Notice: IT'S ME cannot unlock a critical risk lockdown; the email directs to Reset Password.
+    """
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    ua_raw = info.get("user_agent")
+    browser_os = parse_user_agent(ua_raw)
+    device_cls = info.get("device_class") or classify_device_from_headers(ua_raw, hint=None)
+    device_browser = f"{device_display_label(device_cls)} - {browser_os}"
+    ip_addr = str(info.get("ip") or "Unknown")
+    risk_score = info.get("risk_score", 80)
+    hours_label = max(1, round(int(Config.RISK_LOCKDOWN_SECONDS) / 3600))
+    reason_label = str(info.get("reason_label") or "Critical risk score threshold reached")
+    forgot_url = f"{Config.FRONTEND_URL}/auth/login?forgot=1"
+
+    subject = f"CRITICAL SECURITY LOCKDOWN: {username} ({hours_label}-hour protection)"
+    rows = [
+        ("Alert Time", timestamp_str),
+        ("Risk Score", f"{risk_score} / 100 (CRITICAL)"),
+        ("Trigger", reason_label),
+        ("Duration", f"{hours_label} hours (auto-resets to {int(Config.RISK_POST_LOCKDOWN_SCORE)})"),
+        ("Device & Browser", device_browser),
+        ("IP Address", ip_addr),
+    ]
+    if info.get("copy_notice"):
+        rows.append(("Dual Alert", str(info["copy_notice"])))
+
+    blocks = [
+        {"type": "heading", "text": f"Critical Risk Lockdown Activated for {username}"},
+        {
+            "type": "paragraph",
+            "text": (
+                f"Your MFBAS Risk Analysis Engine detected high-severity security activity ({reason_label}). "
+                f"All active sessions were signed out and the account is locked for {hours_label} hours."
+            ),
+        },
+        {"type": "info_rows", "rows": rows},
+        {
+            "type": "security_note",
+            "text": "Critical risk lockdowns cannot be cleared early via IT'S ME links. If this was unexpected, reset your password.",
+        },
+        {"type": "button", "text": "Reset Password", "url": forgot_url},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=True, show_dashboard_button=False)
+    return subject, html_body, text_body
+
+
+def build_risk_increase_email(user: dict, ctx: dict | None = None) -> tuple[str, str, str]:
+    """
+    Friendly MFBAS Risk Security Report sent when an account's risk score increases:
+    - Shows sanitized score, band, points added, trigger summary, device & time
+    - Provides clear, friendly steps to recover score via clean logins & protect data safely
+    """
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    role = str(user.get("role") or "USER").upper()
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    ua_raw = info.get("user_agent")
+    browser_os = parse_user_agent(ua_raw)
+    device_cls = info.get("device_class") or classify_device_from_headers(ua_raw, hint=None)
+    device_browser = f"{device_display_label(device_cls)} - {browser_os}"
+    ip_addr = str(info.get("ip") or "Unknown")
+
+    score_int = int(round(float(info.get("score", 0) or 0)))
+    delta = float(info.get("delta", 0) or 0)
+    delta_str = f"+{int(delta) if delta.is_integer() else round(delta, 1)} pts"
+    band = str(info.get("band") or "MODERATE").upper()
+    prev_band = str(info.get("previous_band") or "").upper()
+    reason_label = str(info.get("reason_label") or "Unusual authentication or Vault security event")
+    source_name = str(info.get("source") or "risk").upper()
+
+    risk_url = f"{Config.FRONTEND_URL}/auth/dashboard/risk"
+    forgot_url = f"{Config.FRONTEND_URL}/auth/login?forgot=1"
+
+    subject = f"MFBAS Risk Report: Score increased to {score_int}/100 ({band})"
+    score_display = (
+        f"{score_int} / 100 ({prev_band} -> {band})"
+        if prev_band and prev_band != band
+        else f"{score_int} / 100 ({band})"
+    )
+
+    rows = [
+        ("Report Time", timestamp_str),
+        ("Account", f"{username} ({role})"),
+        ("Current Risk Score", score_display),
+        ("Score Change", delta_str),
+        ("Detected Trigger", f"[{source_name}] {reason_label}"),
+        ("Device & Browser", device_browser),
+        ("IP Address", ip_addr),
+    ]
+    if info.get("copy_notice"):
+        rows.append(("Dual Alert", str(info["copy_notice"])))
+
+    friendly_tips = [
+        "Complete clean logins normally: verified Keystroke logins recover -7 pts (-2 biometric + -5 login) and OTP ZEN logins recover -8 pts (-3 OTP + -5 login), plus -1 pt on trusted devices (up to -15 pts per 24 hours).",
+        "Keep your File Vault clean: upload only trusted, malware-free files (-0.5 pt per clean ClamAV scan & authorized Vault action, up to -3 pts/day) and avoid repeated blocked uploads.",
+        "Keep your data & credentials safe: never share your password or OTP codes, keep a verified Backup Gmail active in your Dashboard, and review recent login activity if this attempt looks unfamiliar.",
+        "Passive recovery: every 24 hours of quiet, normal activity automatically cools regular risk by -3 pts (confirmed malware penalties cool gradually with a 7-day half-life).",
+    ]
+
+    blocks = [
+        {"type": "heading", "text": f"Security Risk Report for {username}"},
+        {
+            "type": "paragraph",
+            "text": (
+                f"Your MFBAS Risk Analysis Engine recorded a {delta_str} increase ({reason_label}), "
+                f"bringing your live score to {score_int}/100 ({band}). Here is a friendly summary of how "
+                "to bring your score back down and keep your account and files safe."
+            ),
+        },
+        {"type": "badge", "label": "Risk Status", "text": f"{score_int}/100 · {band}"},
+        {"type": "info_rows", "rows": rows},
+        {"type": "tips_card", "title": "How to Solve & Lower Your Risk Score", "items": friendly_tips},
+        {"type": "button", "text": "Open Risk Analysis", "url": risk_url},
+        {
+            "type": "security_note",
+            "text": f"Did you not recognize this activity? Protect your account now via Reset Password: {forgot_url}",
+        },
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=True, show_dashboard_button=True)
+    return subject, html_body, text_body
+
+
+def build_mail_test_email(user: dict) -> tuple[str, str, str]:
+    """Builds a live Gmail verification report triggered cleanly from Dashboard / Risk Analysis."""
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    subject = f"MFBAS Gmail Service Verified ({username})"
+    blocks = [
+        {"type": "heading", "text": f"Gmail Delivery Confirmed for {username}"},
+        {
+            "type": "paragraph",
+            "text": (
+                "Your MFBAS Gmail security notification service is active and working normally. "
+                "Security alerts, OTP ZEN codes, and Risk Analysis Reports will arrive here."
+            ),
+        },
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Verified At", timestamp_str),
+                ("Transport", str(Config.MAIL_TRANSPORT or "smtp").upper()),
+                ("Risk Reports", "Enabled" if Config.NOTIFY_ON_RISK_INCREASE else "Disabled"),
+            ],
+        },
+        {
+            "type": "tips_card",
+            "title": "Keep Your Account & Data Safe",
+            "items": [
+                "Complete logins naturally to earn up to -15 recovery points per 24 hours.",
+                "Always keep a verified Backup Recovery Gmail enabled in your Dashboard.",
+                "Store documents through File Vault's 6-policy ClamAV & ABAC pipeline.",
+            ],
+        },
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=True, show_dashboard_button=True)
     return subject, html_body, text_body
