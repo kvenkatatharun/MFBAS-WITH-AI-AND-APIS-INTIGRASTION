@@ -31,6 +31,7 @@ from services.analytics import (
 from services.accounts import (
     AccountCleanupError,
     SubAccountRuleError,
+    delete_optional_vault_rows,
     delete_user_full_cleanup,
     get_parent_username,
     is_sub_account,
@@ -40,6 +41,7 @@ from services.accounts import (
     validate_parent_for_return,
 )
 from services.avatar import delete_avatar_object_best_effort
+from services.vault_storage import delete_user_vault_objects_best_effort
 from services.crypto import encode_pg_bytea, encrypt_template
 from services.device import classify_device, is_keystroke_capable
 from services.lockdown import get_active_lockdown_for_user
@@ -362,8 +364,18 @@ def delete_account():
                 )
                 return _error(status, code, msg)
 
-    # Remove avatar object from private Storage FIRST, then cascade/delete main DB rows and Auth user
+    # Remove avatar and Vault/Quarantine files from private Storage FIRST, then cascade/delete DB rows
     delete_avatar_object_best_effort(admin, user_id, user.get("avatar_path"))
+    delete_user_vault_objects_best_effort(admin, user_id)
+    try:
+        delete_optional_vault_rows(admin, user_id)
+    except AccountCleanupError as clean_err:
+        status, code, msg = classify_supabase_error(
+            clean_err.cause,
+            default_code="DELETE_FAILED",
+            default_message=f"Deletion failed while removing {clean_err.step_name}. Please retry.",
+        )
+        return _error(status, code, msg)
 
     cleanup_steps = (
         ("lockdowns", lambda: admin.table("lockdowns").delete().eq("user_id", user_id).execute()),

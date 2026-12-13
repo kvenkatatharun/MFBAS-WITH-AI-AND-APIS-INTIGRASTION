@@ -3,7 +3,6 @@ import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { ArrowLeft, LayoutDashboard, Lock, LogIn, Shield, UserPlus } from 'lucide-react';
 import AuthTransition from '../components/AuthTransition';
 import { WebGLFallbackBackground } from '../components/CanvasErrorBoundary';
-import CustomCursor from '../components/CustomCursor';
 import DeviceNotice from '../components/DeviceNotice';
 import UserAvatar from '../components/UserAvatar'; // Sidebar avatar badge (email-free UI)
 import { useAuth } from '../context/AuthContext';
@@ -64,8 +63,6 @@ export default function AuthLayout() {
       ) : (
         <WebGLFallbackBackground />
       )}
-
-      <CustomCursor />
 
       <div
         className={`relative z-10 mx-auto flex min-h-screen flex-col gap-6 px-3 pt-4 pb-24 sm:px-6 ${

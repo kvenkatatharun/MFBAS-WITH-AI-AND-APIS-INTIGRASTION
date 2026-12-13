@@ -36,3 +36,25 @@ export function getSubAccountPermissions(profile) {
     requirePasswordOnAdd: REQUIRE_PASSWORD_CONFIRM_ON_ADD,
   };
 }
+
+/**
+ * Centralized Vault & ABAC Policy Engine permissions across USER and ADMIN phases.
+ * Both phases share identical UI modules; only ADMIN quarantine review visibility differs.
+ */
+export function getVaultPermissions(profile) {
+  const role = String(profile?.role || 'USER').toUpperCase();
+  const accountType = String(profile?.accountType || profile?.account_type || 'main').toLowerCase();
+  const isAdmin = role === 'ADMIN';
+
+  return {
+    role,
+    accountType: accountType === 'sub' ? 'sub' : 'main',
+    canAccessVault: true,
+    canAccessAbacEngine: true,
+    canImportFiles: true,
+    canDownloadOwnFiles: true,
+    canDeleteOwnFiles: true,
+    canViewQuarantineTelemetry: isAdmin,
+    canDownloadAnyUserFile: false, // Strict privacy boundary mirrored on backend
+  };
+}

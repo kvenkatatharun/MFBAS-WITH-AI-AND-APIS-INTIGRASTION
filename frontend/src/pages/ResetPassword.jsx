@@ -2,7 +2,6 @@ import { Suspense, lazy, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, Eye, EyeOff, KeyRound } from 'lucide-react';
 import { WebGLFallbackBackground } from '../components/CanvasErrorBoundary';
-import CustomCursor from '../components/CustomCursor';
 import GlassCard from '../components/GlassCard';
 import { evaluatePasswordStrength } from '../config/rules';
 import { useToast } from '../context/ToastContext';
@@ -62,7 +61,6 @@ export default function ResetPassword() {
       <Suspense fallback={<WebGLFallbackBackground />}>
         <AuthScene3D mouseRef={mouseRef} />
       </Suspense>
-      <CustomCursor />
 
       <div className="perspective-stage relative z-10 w-full max-w-md">
         <Link

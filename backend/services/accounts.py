@@ -15,6 +15,8 @@ from typing import Any
 from config import Config, get_band_bounds_by_name
 from services.analytics import invalidate_analytics_cache
 from services.avatar import delete_avatar_object_best_effort, get_signed_avatar_url
+from services.vault_storage import delete_user_vault_objects_best_effort
+from services.vault_pipeline import invalidate_user_vault_cache
 from services.device import format_attempt_reason
 from services.lockdown import get_active_lockdown_for_user, parse_iso_utc
 from services.notify import (
@@ -554,6 +556,26 @@ def create_sub_account(
     }
 
 
+def delete_optional_vault_rows(admin, target_id: str) -> None:
+    """Deletes File Vault & ABAC rows for target_id (silently skips un-migrated environments)."""
+    for table_name, col in (
+        ("vault_audit", "user_id"),
+        ("quarantine_files", "owner_id"),
+        ("file_scan_results", "owner_id"),
+        ("import_jobs", "owner_id"),
+        ("vault_files", "owner_id"),
+        ("google_connections", "user_id"),
+    ):
+        try:
+            admin.table(table_name).delete().eq(col, target_id).execute()
+        except Exception as exc:
+            err_str = str(exc)
+            if "PGRST205" in err_str or "Could not find the table" in err_str:
+                continue
+            raise AccountCleanupError(table_name, exc) from exc
+    invalidate_user_vault_cache(target_id)
+
+
 def delete_user_full_cleanup(
     admin,
     target_profile: dict,
@@ -564,9 +586,8 @@ def delete_user_full_cleanup(
     """
     Shared idempotent user deletion sequence:
     - Sends pre-delete notice email to sub account (if notify_sub_main_username provided)
-    - Removes Storage avatar file first
-    - Deletes lockdowns, keystroke_templates, keystroke_sessions, otp_codes, login_attempts,
-      password_resets, profiles row, and Supabase Auth user in order
+    - Removes Storage avatar & Vault/Quarantine files first
+    - Deletes Vault/ABAC rows, lockdowns, recovery, templates, sessions, otp_codes, attempts, resets, profiles, and Auth user
     """
     target_id = target_profile["id"]
 
@@ -576,6 +597,8 @@ def delete_user_full_cleanup(
         )
 
     delete_avatar_object_best_effort(admin, target_id, target_profile.get("avatar_path"))
+    delete_user_vault_objects_best_effort(admin, target_id)
+    delete_optional_vault_rows(admin, target_id)
 
     cleanup_steps = (
         ("lockdowns", lambda: admin.table("lockdowns").delete().eq("user_id", target_id).execute()),

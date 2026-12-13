@@ -12,6 +12,7 @@ from supabase import Client, ClientOptions, create_client
 
 from config import Config
 from services.avatar import ensure_private_avatars_bucket
+from services.vault_storage import ensure_private_vault_buckets
 
 logger = logging.getLogger("mfbas.supabase")
 
@@ -63,6 +64,9 @@ def warm_supabase_clients() -> None:
         )
         # Ensure private Storage bucket 'avatars' exists on startup
         ensure_private_avatars_bucket(admin)
+        # Ensure private Vault/Quarantine Storage buckets exist when using Supabase Storage
+        if Config.STORAGE_PROVIDER == "supabase":
+            ensure_private_vault_buckets(admin)
     except Exception as exc:
         logger.warning(f"supabase_warmup_skipped reason={type(exc).__name__}")
 
@@ -126,6 +130,15 @@ def classify_supabase_error(exc: Exception, default_code: str = "DATABASE_ERROR"
                 503,
                 "SCHEMA_NOT_READY",
                 "Security lockdown tables are missing. Run the updated backend/supabase_migration.sql in your Supabase SQL Editor.",
+            )
+        if any(
+            t in err_str
+            for t in ("vault_files", "import_jobs", "file_scan_results", "quarantine_files", "abac_policies", "vault_audit")
+        ):
+            return (
+                503,
+                "SCHEMA_NOT_READY",
+                "File Vault / ABAC tables are missing. Run Section 13 of backend/supabase_migration.sql in your Supabase SQL Editor.",
             )
         return (
             503,

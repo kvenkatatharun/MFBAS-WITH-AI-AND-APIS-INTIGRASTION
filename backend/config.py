@@ -95,6 +95,78 @@ class Config:
     BACKUP_MAX_CHANGES_PER_DAY: int = int(os.getenv("BACKUP_MAX_CHANGES_PER_DAY", "5"))
     BACKUP_ACTIVATION_DELAY_HOURS: int = int(os.getenv("BACKUP_ACTIVATION_DELAY_HOURS", "0"))
 
+    # File Vault & ABAC Policy Engine Settings
+    STORAGE_PROVIDER: str = os.getenv("STORAGE_PROVIDER", "supabase").strip().lower()
+    VAULT_BUCKET: str = os.getenv("VAULT_BUCKET", "vault").strip()
+    QUARANTINE_BUCKET: str = os.getenv("QUARANTINE_BUCKET", "quarantine").strip()
+    VAULT_STAGING_DIR: str = os.getenv("VAULT_STAGING_DIR", "").strip()
+    LOCAL_VAULT_ROOT: str = os.getenv("LOCAL_VAULT_ROOT", "").strip()
+    VAULT_UPLOAD_TIMEOUT_SECONDS: int = int(os.getenv("VAULT_UPLOAD_TIMEOUT_SECONDS", "300"))
+    VAULT_STAGING_TTL_SECONDS: int = int(os.getenv("VAULT_STAGING_TTL_SECONDS", "1800"))
+    # Note: Supabase Free Plan defaults to 50 MB max single file size; increase on Pro or local storage
+    VAULT_MAX_FILE_BYTES: int = int(os.getenv("VAULT_MAX_FILE_BYTES", str(50 * 1024 * 1024)))
+    VAULT_MAX_REQUEST_BYTES: int = int(os.getenv("VAULT_MAX_REQUEST_BYTES", str(100 * 1024 * 1024)))
+    VAULT_DEFAULT_QUOTA_BYTES: int = int(os.getenv("VAULT_DEFAULT_QUOTA_BYTES", str(500 * 1024 * 1024)))
+    VAULT_MIN_FREE_DISK_BYTES: int = int(os.getenv("VAULT_MIN_FREE_DISK_BYTES", str(250 * 1024 * 1024)))
+    VAULT_SIGNED_URL_TTL_SECONDS: int = int(os.getenv("VAULT_SIGNED_URL_TTL_SECONDS", "60"))
+    VAULT_MAX_FILES_PER_IMPORT: int = int(os.getenv("VAULT_MAX_FILES_PER_IMPORT", "10"))
+    VAULT_PAGE_LIMIT_DEFAULT: int = 20
+
+    # Policy 01: File Type Allow-list & Executable/Script Denylist
+    EXTRA_ALLOWED_EXTENSIONS: tuple[str, ...] = tuple(
+        ext.strip().lower().lstrip(".")
+        for ext in os.getenv("EXTRA_ALLOWED_EXTENSIONS", "").split(",")
+        if ext.strip()
+    )
+    UNKNOWN_FILE_ACTION: str = os.getenv("UNKNOWN_FILE_ACTION", "deny").strip().lower()
+    SVG_ALLOW_SANITIZED: bool = os.getenv("SVG_ALLOW_SANITIZED", "1") == "1"
+
+    # Policy 02: ClamAV Malware Scanning (clamd INSTREAM)
+    CLAMAV_ENABLED: bool = os.getenv("CLAMAV_ENABLED", "1") == "1"
+    CLAMAV_HOST: str = os.getenv("CLAMAV_HOST", "127.0.0.1").strip()
+    CLAMAV_PORT: int = int(os.getenv("CLAMAV_PORT", "3310"))
+    CLAMAV_SOCKET: str = os.getenv("CLAMAV_SOCKET", "").strip()
+    CLAMAV_TIMEOUT_SECONDS: float = float(os.getenv("CLAMAV_TIMEOUT_SECONDS", "15"))
+    # Never allow on scanner outage: valid choices are "quarantine" or "pending"
+    CLAMAV_DOWN_ACTION: str = os.getenv("CLAMAV_DOWN_ACTION", "quarantine").strip().lower()
+    VIRUSTOTAL_API_KEY: str = os.getenv("VIRUSTOTAL_API_KEY", "").strip()
+
+    # Policy 03: Archive Limits & ZIP Bomb Protection
+    ARCHIVE_MAX_FILES: int = int(os.getenv("ARCHIVE_MAX_FILES", "200"))
+    ARCHIVE_MAX_UNCOMPRESSED_BYTES: int = int(
+        os.getenv("ARCHIVE_MAX_UNCOMPRESSED_BYTES", str(150 * 1024 * 1024))
+    )
+    ARCHIVE_MAX_COMPRESSION_RATIO: float = float(os.getenv("ARCHIVE_MAX_COMPRESSION_RATIO", "50.0"))
+    ARCHIVE_MAX_NESTED_DEPTH: int = int(os.getenv("ARCHIVE_MAX_NESTED_DEPTH", "3"))
+
+    # Policy 04: Content Integrity & Security Hygiene
+    OFFICE_MACRO_ACTION: str = os.getenv("OFFICE_MACRO_ACTION", "quarantine").strip().lower()
+    PDF_ACTIVE_JS_ACTION: str = os.getenv("PDF_ACTIVE_JS_ACTION", "quarantine").strip().lower()
+    DUPLICATE_HASH_ACTION: str = os.getenv("DUPLICATE_HASH_ACTION", "allow_with_flag").strip().lower()
+
+    # Policy 05: User / Role / Ownership ABAC Defaults
+    PRIMARY_CAN_VIEW_SUB_FILES: bool = os.getenv("PRIMARY_CAN_VIEW_SUB_FILES", "0") == "1"
+    ADMIN_CAN_VIEW_QUARANTINE: bool = os.getenv("ADMIN_CAN_VIEW_QUARANTINE", "1") == "1"
+    ADMIN_CAN_DOWNLOAD_ANY: bool = os.getenv("ADMIN_CAN_DOWNLOAD_ANY", "0") == "1"
+    SUB_ALLOWED_MAX_RISK: int = int(os.getenv("SUB_ALLOWED_MAX_RISK", "59"))
+
+    # Policy 06: Risk & Environment Scoring
+    RISK_LOW_MAX: int = 34
+    RISK_MEDIUM_MAX: int = 64
+    RISK_QUARANTINE_MIN: int = 65
+    RISK_DENY_MIN: int = 80
+    RISK_MISSING_DATA_ACTION: str = os.getenv("RISK_MISSING_DATA_ACTION", "pending_review").strip().lower()
+    RISK_UPLOAD_BURST_PER_MIN: int = int(os.getenv("RISK_UPLOAD_BURST_PER_MIN", "15"))
+
+    # Phase B OAuth Integration Config (Google Drive)
+    GOOGLE_DRIVE_CLIENT_ID: str = os.getenv("GOOGLE_DRIVE_CLIENT_ID", "").strip()
+    GOOGLE_DRIVE_CLIENT_SECRET: str = os.getenv("GOOGLE_DRIVE_CLIENT_SECRET", "").strip()
+    GOOGLE_DRIVE_REDIRECT_URI: str = os.getenv(
+        "GOOGLE_DRIVE_REDIRECT_URI",
+        "http://localhost:5001/api/google-drive/callback",
+    ).strip()
+    OAUTH_TOKEN_ENC_KEY: str = (os.getenv("OAUTH_TOKEN_ENC_KEY") or KEYSTROKE_ENC_KEY).strip()
+
     # Enrollment & Phrase Settings
     ENROLLMENT_PHRASE: str = "The quick neon fox jumps over the secure dog."
     ENROLL_SAMPLES: int = 3              # Number of enrollment rounds (3 rounds)

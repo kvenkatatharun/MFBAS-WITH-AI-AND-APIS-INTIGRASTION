@@ -7,10 +7,14 @@ const ROUTE_ORDER = {
   register: 0,
   login: 1,
   dashboard: 2,
+  vault: 3,
+  abac: 4,
 };
 
 function getRouteRank(pathname) {
   if (pathname.includes('/register')) return ROUTE_ORDER.register;
+  if (pathname.includes('/dashboard/abac')) return ROUTE_ORDER.abac;
+  if (pathname.includes('/dashboard/vault')) return ROUTE_ORDER.vault;
   if (pathname.includes('/dashboard')) return ROUTE_ORDER.dashboard;
   return ROUTE_ORDER.login;
 }

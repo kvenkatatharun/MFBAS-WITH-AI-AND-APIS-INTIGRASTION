@@ -85,6 +85,8 @@ export default function OtpZenPanel({
 
   const firstBoxRef = useRef(null);
   const verifyBusyRef = useRef(false);
+  const requestBusyRef = useRef(false);
+  const resendBusyRef = useRef(false);
 
   useEffect(() => {
     if (step !== 2) return undefined;
@@ -159,9 +161,10 @@ export default function OtpZenPanel({
 
   const handleGenerateOtp = async (event) => {
     event.preventDefault();
-    if (requesting) return;
+    if (requestBusyRef.current || requesting) return;
 
     primeSirenAudioContext();
+    requestBusyRef.current = true;
     setRequesting(true);
     setStatusMessage('');
     try {
@@ -198,6 +201,7 @@ export default function OtpZenPanel({
         setResendCooldown(err.retryAfterSeconds);
       }
     } finally {
+      requestBusyRef.current = false;
       setRequesting(false);
     }
   };
@@ -267,8 +271,9 @@ export default function OtpZenPanel({
   };
 
   const handleResend = async () => {
-    if (resending || resendCooldown > 0 || resendsUsed >= OTP_MAX_RESENDS_PER_15M) return;
+    if (resendBusyRef.current || resending || resendCooldown > 0 || resendsUsed >= OTP_MAX_RESENDS_PER_15M) return;
     primeSirenAudioContext();
+    resendBusyRef.current = true;
     setResending(true);
     setStatusMessage('');
     try {
@@ -303,6 +308,7 @@ export default function OtpZenPanel({
         setOtpLocked(true);
       }
     } finally {
+      resendBusyRef.current = false;
       setResending(false);
     }
   };

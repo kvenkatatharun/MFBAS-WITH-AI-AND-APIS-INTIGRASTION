@@ -28,7 +28,19 @@ ANALYTICS_CACHE_TTL_SECONDS = 60.0
 
 _SESSION_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mfbas-ks-sess")
 _CACHE_LOCK = threading.Lock()
-_ANALYTICS_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_USER_FETCH_LOCK_GUARD = threading.Lock()
+_USER_FETCH_LOCKS: dict[str, threading.Lock] = {}
+_ANALYTICS_CACHE: dict[tuple[str, str], tuple[float, Any]] = {}
+
+
+def get_analytics_user_lock(user_id: str) -> threading.Lock:
+    """Single-flight per-user lock preventing concurrent analytics panels from querying Supabase 3x."""
+    with _USER_FETCH_LOCK_GUARD:
+        lock = _USER_FETCH_LOCKS.get(user_id)
+        if lock is None:
+            lock = threading.Lock()
+            _USER_FETCH_LOCKS[user_id] = lock
+        return lock
 
 
 def get_cached_analytics(user_id: str, key: str) -> dict[str, Any] | None:

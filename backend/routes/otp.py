@@ -192,9 +192,15 @@ def _invalidate_active_codes(admin, user_id: str, now_iso: str) -> None:
             .limit(20)
             .execute()
         ).data or []
-        for r in rows:
-            if r.get("purpose") != "email_change" and r.get("id"):
-                admin.table("otp_codes").update({"used_at": now_iso}).eq("id", r["id"]).execute()
+        stale_ids = [r["id"] for r in rows if r.get("purpose") != "email_change" and r.get("id")]
+        if not stale_ids:
+            return
+        table = admin.table("otp_codes").update({"used_at": now_iso})
+        if hasattr(table, "in_"):
+            table.in_("id", stale_ids).execute()
+        else:
+            for cid in stale_ids:
+                admin.table("otp_codes").update({"used_at": now_iso}).eq("id", cid).execute()
     except Exception as exc:
         current_app.logger.warning(f"otp_invalidate_prior_skipped: {type(exc).__name__}")
 
@@ -526,8 +532,10 @@ def otp_resend():
         )
 
     now = datetime.now(timezone.utc)
+    hour_iso = (now - timedelta(hours=1)).isoformat()
     session_window_iso = (now - timedelta(minutes=30)).isoformat()
-    recent_30m = _count_otp_rows_since(admin, user_id, session_window_iso)
+    recent_hour = _count_otp_rows_since(admin, user_id, hour_iso)
+    recent_30m = [r for r in recent_hour if (r.get("created_at") or "") >= session_window_iso]
     if not recent_30m:
         return _error(401, "INVALID_CREDENTIALS", "Please enter your password and click Generate OTP first.")
 
@@ -543,8 +551,6 @@ def otp_resend():
                 {"retryAfterSeconds": wait_sec},
             )
 
-    hour_iso = (now - timedelta(hours=1)).isoformat()
-    recent_hour = _count_otp_rows_since(admin, user_id, hour_iso)
     if len(recent_hour) >= Config.OTP_REQUESTS_PER_HOUR:
         return _error(
             429,
@@ -749,10 +755,17 @@ def otp_verify():
 
     enrollment_status = profile.get("enrollment_status") or "full"
     enrolled_wpm_val = 0.0
-    if enrollment_status != "otp_only":
+    is_real_sb = type(admin).__module__.startswith("supabase")
+
+    def _wdb():
+        return get_admin_client() if is_real_sb else admin
+
+    def _q_tpl():
+        if enrollment_status == "otp_only":
+            return 0.0
         try:
             tpl_res = (
-                admin.table("keystroke_templates")
+                _wdb().table("keystroke_templates")
                 .select("enrolled_wpm")
                 .eq("user_id", user_id)
                 .limit(1)
@@ -760,9 +773,34 @@ def otp_verify():
             )
             tpl_row = (tpl_res.data or [None])[0]
             if tpl_row and tpl_row.get("enrolled_wpm") is not None:
-                enrolled_wpm_val = float(tpl_row["enrolled_wpm"])
+                return float(tpl_row["enrolled_wpm"])
         except Exception:
             pass
+        return 0.0
+
+    def _upd_last_login():
+        try:
+            _wdb().table("profiles").update({"last_login_at": now_iso}).eq("id", user_id).execute()
+        except Exception:
+            current_app.logger.warning("otp_last_login_update_skipped")
+
+    def _log_attempts():
+        c = _wdb()
+        _record_attempt(c, user_id, ip, True, format_attempt_reason("VERIFIED_OTP_ZEN", device_class))
+        if via_backup:
+            _record_attempt(c, user_id, ip, True, format_attempt_reason("LOGIN_VIA_BACKUP", device_class))
+
+    if is_real_sb:
+        f_tpl = _CHECK_POOL.submit(_q_tpl)
+        f_upd = _CHECK_POOL.submit(_upd_last_login)
+        f_att = _CHECK_POOL.submit(_log_attempts)
+        enrolled_wpm_val = f_tpl.result()
+        f_upd.result()
+        f_att.result()
+    else:
+        enrolled_wpm_val = _q_tpl()
+        _upd_last_login()
+        _log_attempts()
 
     if enrollment_status == "otp_only" or profile.get("tier") == "OTP Only":
         band_start_val, band_end_val = None, None
@@ -771,15 +809,7 @@ def otp_verify():
         band_start_val = int(band_start)
         band_end_val = None if math.isinf(band_end) else int(band_end)
 
-    try:
-        admin.table("profiles").update({"last_login_at": now_iso}).eq("id", user_id).execute()
-    except Exception:
-        current_app.logger.warning("otp_last_login_update_skipped")
-
     profile["last_login_at"] = now_iso
-    _record_attempt(admin, user_id, ip, True, format_attempt_reason("VERIFIED_OTP_ZEN", device_class))
-    if via_backup:
-        _record_attempt(admin, user_id, ip, True, format_attempt_reason("LOGIN_VIA_BACKUP", device_class))
     invalidate_analytics_cache(user_id)
     session_jwt, csrf_token = issue_session_tokens(profile, auth_method="otp_zen", via_backup=via_backup)
 

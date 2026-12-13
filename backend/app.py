@@ -23,6 +23,7 @@ from routes.lockdown import lockdown_bp
 from routes.otp import otp_bp
 from routes.profile import profile_bp
 from routes.recovery import recovery_bp
+from routes.vault import vault_bp
 from services.notify import warm_mail_workers
 from services.supabase_client import classify_supabase_error, warm_supabase_clients
 
@@ -40,8 +41,8 @@ class JsonLogFormatter(logging.Formatter):
 def create_app() -> Flask:
     app = Flask(__name__)
     app.config["JSON_SORT_KEYS"] = False
-    # Raise multipart limit to 6 MB so POST /api/profile/avatar returns clean JSON errors above 5 MB
-    app.config["MAX_CONTENT_LENGTH"] = 6 * 1024 * 1024
+    # Allow batch multipart Vault imports up to VAULT_MAX_REQUEST_BYTES (avatar keeps strict 5 MB check)
+    app.config["MAX_CONTENT_LENGTH"] = Config.VAULT_MAX_REQUEST_BYTES
     # Never let unhandled route errors bypass JSON/CORS @app.errorhandler(Exception)
     app.config["PROPAGATE_EXCEPTIONS"] = False
 
@@ -64,6 +65,7 @@ def create_app() -> Flask:
         origins=allowed_origins,
         supports_credentials=True,
         allow_headers=["Content-Type", "X-CSRF-Token", "X-Device-Class"],
+        expose_headers=["Content-Disposition"],
         # Include PATCH so /api/profile edits succeed cleanly across browsers
         methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     )
@@ -78,6 +80,7 @@ def create_app() -> Flask:
     app.register_blueprint(lockdown_bp)
     app.register_blueprint(accounts_bp)
     app.register_blueprint(recovery_bp)
+    app.register_blueprint(vault_bp)
 
     @app.after_request
     def apply_security_headers(response):
@@ -91,7 +94,7 @@ def create_app() -> Flask:
 
     @app.errorhandler(413)
     def handle_payload_too_large(_err):
-        return jsonify({"code": "TOO_LARGE", "message": "Uploaded payload exceeds size limit (5 MB max)."}), 413
+        return jsonify({"code": "TOO_LARGE", "message": "Uploaded payload exceeds maximum request size limit."}), 413
 
     @app.errorhandler(429)
     def handle_rate_limit(_err):

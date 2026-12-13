@@ -3,6 +3,7 @@ import { CheckCircle2, Link2, ShieldCheck, UserCog } from 'lucide-react';
 import AnalyticsButton from '../AnalyticsButton';
 import AvatarUploader from '../AvatarUploader';
 import GlassCard from '../GlassCard';
+import VaultNavStack from './VaultNavStack';
 
 /**
  * Full-Width Dashboard Profile Hero Card
@@ -101,6 +102,10 @@ const ProfileHero = memo(function ProfileHero({
                 <UserCog className="h-4 w-4 text-[#B9A7E8]" aria-hidden="true" />
                 <span>Edit profile</span>
               </button>
+            </div>
+
+            <div className="w-full max-w-xl">
+              <VaultNavStack profile={profile} />
             </div>
           </div>
         </div>

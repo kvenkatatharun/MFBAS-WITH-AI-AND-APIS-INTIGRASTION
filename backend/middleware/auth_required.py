@@ -4,6 +4,7 @@ Session JWT, Instant O(1) Logout Revocation & CSRF Authentication Middleware
 - Supports instant O(1) in-memory token revocation on /logout without heavy DB calls
 - Also checks Supabase session_version on protected requests for cross-session invalidation
 """
+from concurrent.futures import ThreadPoolExecutor
 import hmac
 import secrets
 import threading
@@ -23,6 +24,7 @@ from services.supabase_client import classify_supabase_error, get_admin_client
 
 _REVOKED_LOCK = threading.Lock()
 _REVOKED_JTIS: dict[str, int] = {}
+_AUTH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="mfbas-auth")
 
 
 def revoke_session_token(raw_jwt: str | None) -> None:
@@ -128,6 +130,7 @@ def _resolve_session(require_csrf: bool = False):
     """
     g.switch_context = None
     g.signed_in_via_backup = False
+    g.active_lockdown_verified = False
     raw_jwt = request.cookies.get(Config.SESSION_COOKIE_NAME)
     if not raw_jwt:
         return False, None, "", "keystroke", (401, "UNAUTHORIZED", "Authentication required.")
@@ -149,15 +152,32 @@ def _resolve_session(require_csrf: bool = False):
 
     try:
         admin = get_admin_client()
-        res = (
-            admin.table("profiles")
-            .select(
-                "id,username,display_name,bio,email,role,tier,tier_locked,enrollment_status,avatar_path,avatar_updated_at,account_type,parent_id,session_version,last_login_at,created_at"
+        is_real_sb = type(admin).__module__.startswith("supabase")
+
+        def _fetch_profile():
+            c = get_admin_client() if is_real_sb else admin
+            return (
+                c.table("profiles")
+                .select(
+                    "id,username,display_name,bio,email,role,tier,tier_locked,enrollment_status,avatar_path,avatar_updated_at,account_type,parent_id,session_version,last_login_at,created_at"
+                )
+                .eq("id", claims["sub"])
+                .limit(1)
+                .execute()
             )
-            .eq("id", claims["sub"])
-            .limit(1)
-            .execute()
-        )
+
+        def _fetch_lock():
+            c = get_admin_client() if is_real_sb else admin
+            return get_active_lockdown_for_user(c, claims["sub"])
+
+        if is_real_sb:
+            f_prof = _AUTH_POOL.submit(_fetch_profile)
+            f_lock = _AUTH_POOL.submit(_fetch_lock)
+            res = f_prof.result()
+            active_lock = f_lock.result()
+        else:
+            res = _fetch_profile()
+            active_lock = _fetch_lock()
         rows = res.data or []
     except Exception as exc:
         status, code, message = classify_supabase_error(
@@ -185,8 +205,7 @@ def _resolve_session(require_csrf: bool = False):
         if auth_method == "primary_switch":
             auth_method = "otp_zen"
 
-    # Check active lockdown BEFORE session_version so stale Dashboard tabs trigger 423 red screen immediately
-    active_lock = get_active_lockdown_for_user(admin, profile.get("id"))
+    # Active lockdown was fetched in parallel with profile; reject immediately if locked
     if active_lock:
         lock_payload = serialize_lockdown_payload(active_lock)
         return (
@@ -196,6 +215,7 @@ def _resolve_session(require_csrf: bool = False):
             auth_method,
             (423, "ACCOUNT_LOCKDOWN", "Account is currently under Security Lockdown.", lock_payload),
         )
+    g.active_lockdown_verified = True
 
     if int(profile.get("session_version", 1)) != int(claims.get("sv", -1)):
         return False, None, "", "keystroke", (401, "SESSION_REVOKED", "Session revoked. Please log in again.")

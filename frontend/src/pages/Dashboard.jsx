@@ -71,6 +71,7 @@ function DashboardWorkspace() {
   const [deletingAttempts, setDeletingAttempts] = useState(false);
   const [analyticsOpen, setAnalyticsOpen] = useState(false);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
+  const summarySeqRef = useRef(0);
 
   const completedResetWpms = useMemo(() => resetSamples.map((s) => s.wpm), [resetSamples]);
 
@@ -80,6 +81,7 @@ function DashboardWorkspace() {
   });
 
   const loadSummary = useCallback(() => {
+    const seq = ++summarySeqRef.current;
     summaryAbortRef.current?.abort();
     const controller = new AbortController();
     summaryAbortRef.current = controller;
@@ -87,15 +89,15 @@ function DashboardWorkspace() {
     authApi
       .getDashboardSummary({ signal: controller.signal })
       .then((data) => {
-        if (!controller.signal.aborted) setSummary(data);
+        if (!controller.signal.aborted && seq === summarySeqRef.current) setSummary(data);
       })
       .catch((err) => {
-        if (!controller.signal.aborted && err?.code !== 'ABORTED') {
+        if (!controller.signal.aborted && seq === summarySeqRef.current && err?.code !== 'ABORTED') {
           showToast(err.message || 'Unable to load dashboard.', 'error');
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted && seq === summarySeqRef.current) setLoading(false);
       });
   }, [showToast]);
 

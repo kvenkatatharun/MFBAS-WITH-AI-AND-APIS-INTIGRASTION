@@ -30,6 +30,8 @@ const AuthLayout = lazy(() => import('./pages/AuthLayout'));
 const Register = lazy(() => import('./pages/Register'));
 const Login = lazy(() => import('./pages/Login'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
+const FileVaultPage = lazy(() => import('./pages/FileVaultPage'));
+const AbacPolicyEnginePage = lazy(() => import('./pages/AbacPolicyEnginePage'));
 const ResetPassword = lazy(() => import('./pages/ResetPassword'));
 const LockdownScreen = lazy(() => import('./components/LockdownScreen'));
 const LockdownDecidePage = lazy(() => import('./pages/LockdownDecidePage'));
@@ -132,7 +134,6 @@ function LandingPage() {
         <WebGLFallbackBackground />
       )}
 
-      <CustomCursor />
       <ScrollProgress activeSection={activeSection} onNavigate={scrollTo} />
 
       <main id="main-content" className="relative z-10">
@@ -205,6 +206,7 @@ function LockdownGate({ children }) {
 export default function App() {
   return (
     <ToastProvider>
+      <CustomCursor />
       <AuthProvider>
         <LockdownGate>
           <Suspense fallback={<GlassSectionLoader label="Loading MFBAS Workspace..." />}>
@@ -221,6 +223,22 @@ export default function App() {
                   element={
                     <ProtectedRoute>
                       <Dashboard />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="dashboard/vault"
+                  element={
+                    <ProtectedRoute>
+                      <FileVaultPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="dashboard/abac"
+                  element={
+                    <ProtectedRoute>
+                      <AbacPolicyEnginePage />
                     </ProtectedRoute>
                   }
                 />

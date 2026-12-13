@@ -97,10 +97,12 @@
   }
 }
 
-/* Hide system cursor only when desktop custom cursor is enabled */
+/* Hide system cursor only when desktop custom cursor is enabled (keep text I-beam on inputs) */
 body.custom-cursor-enabled,
 body.custom-cursor-enabled a,
 body.custom-cursor-enabled button,
+body.custom-cursor-enabled select,
+body.custom-cursor-enabled label,
 body.custom-cursor-enabled [role='button'] {
   cursor: none !important;
 }

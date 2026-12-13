@@ -26,8 +26,11 @@ export function useIsMobile() {
     }
 
     const isMobile = window.matchMedia(MOBILE_QUERY).matches;
+    // Allow desktop mouse/trackpad fine-pointer devices even when Windows laptops report maxTouchPoints > 0
+    const hasFinePointer = window.matchMedia('(any-hover: hover) and (any-pointer: fine)').matches;
     const isTouch =
-      window.matchMedia(HOVER_NONE_QUERY).matches || navigator.maxTouchPoints > 0;
+      window.matchMedia(HOVER_NONE_QUERY).matches ||
+      (!hasFinePointer && navigator.maxTouchPoints > 0);
     const prefersReducedMotion = window.matchMedia(REDUCED_MOTION_QUERY).matches;
     const qualityTier = detectInitialQualityTier();
 
@@ -46,19 +49,21 @@ export function useIsMobile() {
 
     const mqMobile = window.matchMedia(MOBILE_QUERY);
     const mqHover = window.matchMedia(HOVER_NONE_QUERY);
+    const mqFine = window.matchMedia('(any-hover: hover) and (any-pointer: fine)');
     const mqMotion = window.matchMedia(REDUCED_MOTION_QUERY);
 
     const syncMedia = () => {
       setState((prev) => ({
         ...prev,
         isMobile: mqMobile.matches,
-        isTouch: mqHover.matches || navigator.maxTouchPoints > 0,
+        isTouch: mqHover.matches || (!mqFine.matches && navigator.maxTouchPoints > 0),
         prefersReducedMotion: mqMotion.matches,
       }));
     };
 
     mqMobile.addEventListener('change', syncMedia);
     mqHover.addEventListener('change', syncMedia);
+    mqFine.addEventListener('change', syncMedia);
     mqMotion.addEventListener('change', syncMedia);
 
     // Non-blocking 1s FPS probe to automatically step down quality if needed
@@ -70,6 +75,7 @@ export function useIsMobile() {
       stopProbe();
       mqMobile.removeEventListener('change', syncMedia);
       mqHover.removeEventListener('change', syncMedia);
+      mqFine.removeEventListener('change', syncMedia);
       mqMotion.removeEventListener('change', syncMedia);
     };
   }, [state.qualityTier]);

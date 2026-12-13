@@ -57,8 +57,43 @@ export const BACKUP_MAX_RESENDS_PER_15M = 3;
 export const BACKUP_MAX_CHANGES_PER_DAY = 5;
 export const BACKUP_ACTIVATION_DELAY_HOURS = 0;
 
+// File Vault & ABAC Policy Engine Constants (mirrored by backend/config.py)
+export const VAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
+export const VAULT_DEFAULT_QUOTA_BYTES = 500 * 1024 * 1024;
+export const VAULT_MAX_FILES_PER_IMPORT = 10;
+
+export const VAULT_CATEGORY_CHIPS = [
+  { key: 'all', label: 'ALL' },
+  { key: 'images', label: 'IMAGES' },
+  { key: 'pdf', label: 'PDF' },
+  { key: 'docs', label: 'DOCS' },
+  { key: 'video', label: 'VIDEO' },
+  { key: 'audio', label: 'AUDIO' },
+  { key: 'files', label: 'FILES' },
+];
+
+export const VAULT_PIPELINE_STAGES = [
+  { key: 'select_file', label: 'Select File' },
+  { key: 'import_source', label: 'Import Source' },
+  { key: 'abac_start', label: 'ABAC Engine' },
+  { key: 'metadata', label: 'Metadata' },
+  { key: 'policy_01_file_type', label: '01 File Type' },
+  { key: 'policy_03_size_quota', label: '03 Size & Quota' },
+  { key: 'policy_04_content_integrity', label: '04 Integrity' },
+  { key: 'policy_02_malware', label: '02 Malware Scan' },
+  { key: 'policy_05_authorization', label: '05 Ownership ABAC' },
+  { key: 'policy_06_risk', label: '06 Risk Score' },
+  { key: 'final_decision', label: 'Decision' },
+];
+
 // Strict internal redirect allow-list for ?next= links from security emails (blocks open redirects)
-const ALLOWED_NEXT_PATHS = new Set(['/auth/dashboard', '/auth/login', '/auth/register']);
+const ALLOWED_NEXT_PATHS = new Set([
+  '/auth/dashboard',
+  '/auth/dashboard/vault',
+  '/auth/dashboard/abac',
+  '/auth/login',
+  '/auth/register',
+]);
 
 export function getSafeRedirectTarget(rawNext, fallback = '/auth/dashboard') {
   if (!rawNext || typeof rawNext !== 'string') return fallback;
