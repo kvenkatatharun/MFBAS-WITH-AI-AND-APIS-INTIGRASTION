@@ -224,7 +224,11 @@ def send_email(recipient: str, subject: str, html_body: str, text_body: str) -> 
         _send_via_smtp(msg)
 
 
-def send_password_reset_email(recipient: str, reset_url: str) -> None:
+def send_password_reset_email(
+    recipient: str,
+    reset_url: str,
+    copy_notice: str | None = None,
+) -> None:
     """Sends the restyled forgot-password email using the warm mail transport."""
-    subject, html_body, text_body = build_forgot_password_email(reset_url)
+    subject, html_body, text_body = build_forgot_password_email(reset_url, copy_notice=copy_notice)
     send_email(recipient, subject, html_body, text_body)

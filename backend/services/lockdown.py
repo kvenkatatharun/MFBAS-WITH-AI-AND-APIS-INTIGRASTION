@@ -17,6 +17,7 @@ from config import Config
 from services.crypto import hash_token
 from services.device import format_attempt_reason
 from services.notify import send_lockdown_email
+from services.recovery import get_active_backup_email
 from services.supabase_client import get_admin_client
 
 logger = logging.getLogger("mfbas.lockdown")
@@ -355,7 +356,7 @@ def start_lockdown(
     its_me_url = f"{Config.FRONTEND_URL}/lockdown/decide?t={its_me_raw}"
     not_me_url = f"{Config.FRONTEND_URL}/lockdown/decide?t={not_me_raw}"
 
-    # Fire background email alert; never blocks API response
+    # Fire background email alert to BOTH primary & verified backup inboxes cleanly
     send_lockdown_email(
         user_profile,
         {
@@ -365,6 +366,7 @@ def start_lockdown(
             "user_agent": user_agent,
             "its_me_url": its_me_url,
             "not_me_url": not_me_url,
+            "backup_email": get_active_backup_email(admin, user_id),
         },
     )
     del its_me_raw

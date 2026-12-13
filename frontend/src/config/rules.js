@@ -48,6 +48,15 @@ export const REQUIRE_PASSWORD_CONFIRM_ON_ADD = false;
 export const SUB_ACCOUNT_CASCADE_ON_MAIN_DELETE = true;
 export const ALLOW_MAIN_TO_REMOVE_SUB = true;
 
+// Recovery Email (Backup Access) Rules (mirrored by backend/config.py)
+export const BACKUP_CODE_LENGTH = 5;
+export const BACKUP_CODE_TTL_SECONDS = 600;
+export const BACKUP_MAX_ATTEMPTS = 5;
+export const BACKUP_RESEND_COOLDOWN_SECONDS = 30;
+export const BACKUP_MAX_RESENDS_PER_15M = 3;
+export const BACKUP_MAX_CHANGES_PER_DAY = 5;
+export const BACKUP_ACTIVATION_DELAY_HOURS = 0;
+
 // Strict internal redirect allow-list for ?next= links from security emails (blocks open redirects)
 const ALLOWED_NEXT_PATHS = new Set(['/auth/dashboard', '/auth/login', '/auth/register']);
 

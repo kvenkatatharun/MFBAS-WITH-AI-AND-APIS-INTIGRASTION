@@ -361,23 +361,32 @@ def build_login_email(user: dict, ctx: dict | None = None) -> tuple[str, str, st
     forgot_url = f"{Config.FRONTEND_URL}/auth/login?forgot=1"
 
     subject = f"Welcome back, {username}. Login at {timestamp_str}"
+    rows = [
+        ("Login Time", timestamp_str),
+        ("Method", method_label),
+        ("Verified by", verified_by),
+        ("Device & Browser", device_browser),
+        ("IP Address", ip_addr),
+        ("Locked Band", band_summary),
+    ]
+    if info.get("via_backup"):
+        rows.append(("Access Status", "Signed in with backup email"))
+    if info.get("copy_notice"):
+        rows.append(("Security Copy", str(info["copy_notice"])))
+
     blocks = [
         {"type": "heading", "text": f"Welcome back, {username}"},
         {"type": "paragraph", "text": summary_text},
-        {
-            "type": "info_rows",
-            "rows": [
-                ("Login Time", timestamp_str),
-                ("Method", method_label),
-                ("Verified by", verified_by),
-                ("Device & Browser", device_browser),
-                ("IP Address", ip_addr),
-                ("Locked Band", band_summary),
-            ],
-        },
-        {"type": "security_note", "text": "Wasn't you? Reset your password now."},
-        {"type": "button", "text": "Reset Password", "url": forgot_url},
     ]
+    if info.get("via_backup"):
+        blocks.append({"type": "badge", "label": "Login Alert", "text": "Signed in with backup email"})
+    blocks.extend(
+        [
+            {"type": "info_rows", "rows": rows},
+            {"type": "security_note", "text": "Wasn't you? Reset your password now."},
+            {"type": "button", "text": "Reset Password", "url": forgot_url},
+        ]
+    )
     html_body, text_body = render_email(subject, blocks, include_about=True)
     return subject, html_body, text_body
 
@@ -395,6 +404,13 @@ def build_otp_email(user: dict, code: str, ctx: dict | None = None) -> tuple[str
     ttl_minutes = max(1, int(Config.OTP_TTL_SECONDS // 60))
 
     subject = "Your MFBAS verification code"
+    otp_rows = [
+        ("Request Time", timestamp_str),
+        ("Device & Browser", device_browser),
+        ("IP Address", ip_addr),
+    ]
+    if info.get("copy_notice"):
+        otp_rows.append(("Security Copy", str(info["copy_notice"])))
     blocks = [
         {"type": "heading", "text": f"Hi {username},"},
         {"type": "otp_code", "caption": "OTP ZEN Verification Code", "code": code},
@@ -402,14 +418,7 @@ def build_otp_email(user: dict, code: str, ctx: dict | None = None) -> tuple[str
             "type": "paragraph",
             "text": f"This code expires in {ttl_minutes} minutes. Use it once. Never share it.",
         },
-        {
-            "type": "info_rows",
-            "rows": [
-                ("Request Time", timestamp_str),
-                ("Device & Browser", device_browser),
-                ("IP Address", ip_addr),
-            ],
-        },
+        {"type": "info_rows", "rows": otp_rows},
         {
             "type": "security_note",
             "text": "Did not request this? Ignore this email and reset your password.",
@@ -425,14 +434,17 @@ def build_otp_email(user: dict, code: str, ctx: dict | None = None) -> tuple[str
     return subject, html_body, text_body
 
 
-def build_forgot_password_email(reset_url: str) -> tuple[str, str, str]:
+def build_forgot_password_email(
+    reset_url: str,
+    copy_notice: str | None = None,
+) -> tuple[str, str, str]:
     """Restyles the existing forgot-password email using the shared MFBAS render_email template."""
     subject = "MFBAS - Password Reset Request"
     blocks = [
         {"type": "heading", "text": "Reset your account password"},
         {
             "type": "paragraph",
-            "text": "We received a request to reset your MFBAS password. Click below to create a new password, then sign in with your keystroke rhythm.",
+            "text": "We received a request to reset your MFBAS password. Click below to create a new password, then sign in with your keystroke rhythm or OTP ZEN.",
         },
         {"type": "button", "text": "Create new password", "url": reset_url},
         {
@@ -440,6 +452,8 @@ def build_forgot_password_email(reset_url: str) -> tuple[str, str, str]:
             "text": f"This link expires in {Config.RESET_TOKEN_TTL_MINUTES} minutes and can only be used once. If you didn't request this, safely ignore it.",
         },
     ]
+    if copy_notice:
+        blocks.append({"type": "paragraph", "text": str(copy_notice)})
     html_body, text_body = render_email(subject, blocks, include_about=False)
     return subject, html_body, text_body
 
@@ -478,18 +492,18 @@ def build_keystroke_reset_email(user: dict, ctx: dict | None = None) -> tuple[st
         info.get("band_end"),
     )
     subject = f"MFBAS keystroke profile updated: {username}"
+    reset_rows = [
+        ("Updated At", timestamp_str),
+        ("Enrolled Speed", f"{info.get('enrolled_wpm', '—')} WPM"),
+        ("IP Address", str(info.get("ip") or "Unknown")),
+    ]
+    if info.get("copy_notice"):
+        reset_rows.append(("Security Copy", str(info["copy_notice"])))
     blocks = [
         {"type": "heading", "text": f"Keystroke pattern updated for {username}"},
         {"type": "paragraph", "text": "A fresh 3-round biometric enrollment updated your encrypted keystroke template and locked speed band."},
         {"type": "badge", "label": "New Locked Band", "text": band_summary},
-        {
-            "type": "info_rows",
-            "rows": [
-                ("Updated At", timestamp_str),
-                ("Enrolled Speed", f"{info.get('enrolled_wpm', '—')} WPM"),
-                ("IP Address", str(info.get("ip") or "Unknown")),
-            ],
-        },
+        {"type": "info_rows", "rows": reset_rows},
         {"type": "security_note", "text": "Wasn't you? Reset your password now."},
         {"type": "button", "text": "Open Dashboard", "url": f"{Config.FRONTEND_URL}/auth/dashboard"},
     ]
@@ -503,17 +517,17 @@ def build_password_changed_email(user: dict, ctx: dict | None = None) -> tuple[s
     username = str(user.get("username") or "User")
     timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
     subject = f"MFBAS password changed: {username}"
+    pw_rows = [
+        ("Account", username),
+        ("Changed At", timestamp_str),
+        ("IP Address", str(info.get("ip") or "Unknown")),
+    ]
+    if info.get("copy_notice"):
+        pw_rows.append(("Security Copy", str(info["copy_notice"])))
     blocks = [
         {"type": "heading", "text": f"Password changed for {username}"},
         {"type": "paragraph", "text": "Your MFBAS password was updated and all prior sessions were signed out."},
-        {
-            "type": "info_rows",
-            "rows": [
-                ("Account", username),
-                ("Changed At", timestamp_str),
-                ("IP Address", str(info.get("ip") or "Unknown")),
-            ],
-        },
+        {"type": "info_rows", "rows": pw_rows},
         {"type": "security_note", "text": "Wasn't you? Reset your password now."},
         {"type": "button", "text": "Sign In", "url": f"{Config.FRONTEND_URL}/auth/login"},
     ]
@@ -662,6 +676,7 @@ def build_lockdown_email(user: dict, ctx: dict | None = None) -> tuple[str, str,
                 <td style="padding:7px 10px 7px 0;font-size:12px;font-weight:600;color:#B9A7E8;width:36%;">IP Address</td>
                 <td style="padding:7px 0;font-size:13px;color:#F5F3FA;">{_esc(ip_addr)}</td>
               </tr>
+              {f'<tr><td style="padding:7px 10px 7px 0;font-size:12px;font-weight:600;color:#B9A7E8;border-top:1px solid #2F2352;width:36%;">Dual Alert</td><td style="padding:7px 0;font-size:13px;color:#F5F3FA;border-top:1px solid #2F2352;">{_esc(str(info.get("copy_notice")))}</td></tr>' if info.get("copy_notice") else ''}
             </table>
           </td>
         </tr>
@@ -847,4 +862,123 @@ def build_sub_account_deleted_notice_email(
         {"type": "security_note", "text": "If this deletion was unexpected, contact your account administrator."},
     ]
     html_body, text_body = render_email(subject, blocks, include_about=False, show_dashboard_button=False)
+    return subject, html_body, text_body
+
+
+def build_recovery_code_email(
+    user: dict,
+    code: str,
+    masked_target: str,
+    purpose: str = "add",
+    ctx: dict | None = None,
+) -> tuple[str, str, str]:
+    """5-digit Backup Recovery confirmation email for add/change/remove (10-min TTL)."""
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    ua_raw = info.get("user_agent")
+    browser_os = parse_user_agent(ua_raw)
+    device_cls = info.get("device_class") or classify_device_from_headers(ua_raw, hint=None)
+    device_browser = f"{device_display_label(device_cls)} - {browser_os}"
+    ip_addr = str(info.get("ip") or "Unknown")
+    ttl_minutes = max(1, int(Config.BACKUP_CODE_TTL_SECONDS // 60))
+
+    if purpose == "remove":
+        subject = "Confirm removal of your MFBAS backup recovery email"
+        heading = f"Confirm backup email removal for {username}"
+        desc = (
+            f"Enter this {Config.BACKUP_CODE_LENGTH}-digit code to permanently remove your backup recovery email "
+            f"({masked_target}). Never share this code."
+        )
+        caption = "Backup Removal Confirmation Code"
+    elif purpose == "change":
+        subject = "Verify your new MFBAS backup recovery email"
+        heading = f"Verify your new backup email for {username}"
+        desc = (
+            f"Enter this {Config.BACKUP_CODE_LENGTH}-digit code to update your backup recovery access to "
+            f"{masked_target}. OTPs and security alerts will also be sent here."
+        )
+        caption = "Backup Recovery Verification Code"
+    else:
+        subject = "Verify your MFBAS backup recovery email"
+        heading = f"Verify backup access for {username}"
+        desc = (
+            f"Enter this {Config.BACKUP_CODE_LENGTH}-digit code to bind {masked_target} as your backup recovery email. "
+            "Once active, you can log in with this address and receive security alerts."
+        )
+        caption = "Backup Recovery Verification Code"
+
+    blocks = [
+        {"type": "heading", "text": heading},
+        {"type": "otp_code", "caption": caption, "code": code},
+        {"type": "paragraph", "text": f"{desc} Expires in {ttl_minutes} minutes."},
+        {
+            "type": "info_rows",
+            "rows": [
+                ("Request Time", timestamp_str),
+                ("Target Address", masked_target),
+                ("Device & Browser", device_browser),
+                ("IP Address", ip_addr),
+            ],
+        },
+        {
+            "type": "security_note",
+            "text": "Did not request this backup email action? Ignore it and reset your password immediately.",
+        },
+        {"type": "button", "text": "Reset Password", "url": f"{Config.FRONTEND_URL}/auth/login?forgot=1"},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=False, show_dashboard_button=False)
+    return subject, html_body, text_body
+
+
+def build_recovery_status_alert_email(
+    user: dict,
+    event_type: str,
+    masked_backup: str | None = None,
+    masked_other: str | None = None,
+    ctx: dict | None = None,
+) -> tuple[str, str, str]:
+    """Dual-inbox security alert whenever a backup recovery email is verified, changed, or removed."""
+    info = ctx or {}
+    username = str(user.get("username") or "User")
+    timestamp_str = format_timestamp_tz(tz_name=Config.MAIL_TZ)
+    ip_addr = str(info.get("ip") or "Unknown")
+    ua_raw = info.get("user_agent")
+    browser_os = parse_user_agent(ua_raw)
+    device_cls = info.get("device_class") or classify_device_from_headers(ua_raw, hint=None)
+    device_browser = f"{device_display_label(device_cls)} - {browser_os}"
+
+    if event_type == "removed":
+        subject = f"MFBAS security alert: backup email removed for {username}"
+        heading = "Backup recovery email removed"
+        desc = f"Your verified backup email ({masked_backup or 'removed'}) was removed from your MFBAS account."
+    elif event_type == "changed":
+        subject = f"MFBAS security alert: backup email changed for {username}"
+        heading = "Backup recovery email changed"
+        desc = f"Your MFBAS backup recovery email was updated to {masked_backup or 'your new backup address'}."
+    else:
+        subject = f"MFBAS security alert: backup recovery email active for {username}"
+        heading = "Backup recovery email active"
+        desc = (
+            f"Your backup recovery email ({masked_backup or 'backup'}) is verified and active. "
+            "This email can now be used to log in as backup and receive OTPs and security alerts."
+        )
+
+    rows = [
+        ("Account", username),
+        ("Updated At", timestamp_str),
+        ("Device & Browser", device_browser),
+        ("IP Address", ip_addr),
+    ]
+    if masked_other:
+        rows.append(("Linked Inbox", masked_other))
+
+    blocks = [
+        {"type": "heading", "text": heading},
+        {"type": "paragraph", "text": desc},
+        {"type": "info_rows", "rows": rows},
+        {"type": "security_note", "text": "Wasn't you? Reset your password and secure your account immediately."},
+        {"type": "button", "text": "Reset Password", "url": f"{Config.FRONTEND_URL}/auth/login?forgot=1"},
+    ]
+    html_body, text_body = render_email(subject, blocks, include_about=False, show_dashboard_button=True)
     return subject, html_body, text_body

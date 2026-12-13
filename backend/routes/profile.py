@@ -44,6 +44,7 @@ from services.otp import (
     is_valid_otp_format,
     verify_otp_hash,
 )
+from services.recovery import get_active_backup_email, is_email_taken_globally
 from services.supabase_client import (
     classify_supabase_error,
     get_admin_client,
@@ -120,6 +121,7 @@ def _serialize_user_profile(row: dict, auth_method: str = "keystroke") -> dict:
         "parentUsername": parent_username,
         "switchedFromPrimary": bool(switch_ctx) and acct_type == "sub",
         "subSlot": int(switch_ctx["slot"]) if switch_ctx and acct_type == "sub" and switch_ctx.get("slot") else None,
+        "signedInViaBackup": bool(getattr(g, "signed_in_via_backup", False)) if has_request_context() and acct_type == "main" else False,
         "avatarPath": row.get("avatar_path"),
         "avatarUpdatedAt": row.get("avatar_updated_at"),
         "bandStart": band_start_val,
@@ -355,7 +357,11 @@ def update_profile():
     send_profile_updated_email(
         updated,
         changed_labels,
-        {"ip": _client_ip(), "user_agent": request.headers.get("User-Agent", "")},
+        {
+            "ip": _client_ip(),
+            "user_agent": request.headers.get("User-Agent", ""),
+            "backup_email": get_active_backup_email(admin, user["id"]),
+        },
     )
 
     resp_payload: dict[str, object] = {
@@ -367,6 +373,7 @@ def update_profile():
             updated,
             auth_method=auth_method,
             switch_context=getattr(g, "switch_context", None),
+            via_backup=getattr(g, "signed_in_via_backup", False),
         )
         resp_payload["csrfToken"] = csrf_token
         resp = make_response(jsonify(resp_payload), 200)
@@ -423,11 +430,16 @@ def change_password():
         updated_user,
         auth_method=auth_method,
         switch_context=getattr(g, "switch_context", None),
+        via_backup=getattr(g, "signed_in_via_backup", False),
     )
 
     send_password_changed_email(
         updated_user,
-        {"ip": _client_ip(), "user_agent": request.headers.get("User-Agent", "")},
+        {
+            "ip": _client_ip(),
+            "user_agent": request.headers.get("User-Agent", ""),
+            "backup_email": get_active_backup_email(admin, user["id"]),
+        },
     )
 
     resp = make_response(
@@ -464,14 +476,14 @@ def request_email_change_otp():
 
     admin = get_admin_client()
     try:
-        dup = admin.table("profiles").select("id").eq("email", new_email).limit(1).execute()
+        taken, _reason = is_email_taken_globally(admin, new_email, exclude_user_id=user["id"])
     except Exception as exc:
         status, code, msg = classify_supabase_error(
             exc, default_code="DATABASE_ERROR", default_message="Unable to verify email availability."
         )
         return _error(status, code, msg)
 
-    if dup.data and dup.data[0].get("id") != user["id"]:
+    if taken:
         return _error(409, "EMAIL_EXISTS", "This email is already registered with another account.")
 
     now = datetime.now(timezone.utc)
@@ -629,9 +641,9 @@ def confirm_email_change():
             {"remainingAttempts": remaining},
         )
 
-    # Check email conflict once more before committing
-    dup = admin.table("profiles").select("id").eq("email", new_email).limit(1).execute()
-    if dup.data and dup.data[0].get("id") != user["id"]:
+    # Check global primary & backup email uniqueness once more before committing
+    taken_commit, _rc = is_email_taken_globally(admin, new_email, exclude_user_id=user["id"])
+    if taken_commit:
         return _error(409, "EMAIL_EXISTS", "This email is already registered with another account.")
 
     old_email = user.get("email") or ""

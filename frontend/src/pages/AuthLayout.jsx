@@ -27,8 +27,9 @@ export default function AuthLayout() {
   const { isTouch, prefersReducedMotion } = useIsMobile();
   const mouseRef = useMouse({ disabled: isTouch || prefersReducedMotion });
   const [sceneDrift, setSceneDrift] = useState(0);
-  // Unmount R3F Canvas on /auth/dashboard so zero WebGL loop runs inside Dashboard or during leave
-  const showAuthCanvas = !location.pathname.includes('/dashboard');
+  // Unmount R3F Canvas on /auth/dashboard and give Dashboard the centered top-bar shell cleanly
+  const isDashboardRoute = location.pathname.includes('/dashboard');
+  const showAuthCanvas = !isDashboardRoute;
 
   const activeNavIndex = location.pathname.includes('/dashboard')
     ? 2
@@ -66,12 +67,19 @@ export default function AuthLayout() {
 
       <CustomCursor />
 
-      <div className="relative z-10 mx-auto flex min-h-screen max-w-[1240px] flex-col gap-6 px-4 pt-6 pb-24 md:flex-row md:items-start md:px-6 md:py-10">
-        {/* Desktop Glass Sidebar */}
-        <aside
-          aria-label="Authentication navigation"
-          className="glass glass-strong hidden w-64 shrink-0 flex-col justify-between p-5 md:sticky md:top-10 md:flex"
-        >
+      <div
+        className={`relative z-10 mx-auto flex min-h-screen flex-col gap-6 px-3 pt-4 pb-24 sm:px-6 ${
+          isDashboardRoute
+            ? 'max-w-[1240px] md:py-4'
+            : 'max-w-[1240px] md:flex-row md:items-start md:py-10'
+        }`}
+      >
+        {/* Desktop Left Glass Sidebar (Register & Login views only; Dashboard uses TopBar + DashboardShell) */}
+        {!isDashboardRoute && (
+          <aside
+            aria-label="Authentication navigation"
+            className="glass glass-strong hidden w-64 shrink-0 flex-col justify-between p-5 md:sticky md:top-10 md:flex"
+          >
           <div>
             <Link
               to="/"
@@ -172,20 +180,23 @@ export default function AuthLayout() {
 
           <DeviceNotice variant="sidebar" />
         </aside>
+        )}
 
-        {/* Mobile Top Back Link */}
-        <div className="flex items-center justify-between md:hidden">
-          <Link
-            to="/"
-            className="glass-pill inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium text-[#F5F3FA]"
-          >
-            <ArrowLeft className="h-3.5 w-3.5 text-[#B9A7E8]" aria-hidden="true" />
-            <span>MFBAS Home</span>
-          </Link>
-          <span className="font-heading text-xs font-bold tracking-[0.16em] text-[#B9A7E8]">
-            MFBAS AUTH
-          </span>
-        </div>
+        {/* Mobile Top Back Link (Register/Login only; Dashboard uses its compact sticky TopBar) */}
+        {!isDashboardRoute && (
+          <div className="flex items-center justify-between md:hidden">
+            <Link
+              to="/"
+              className="glass-pill inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium text-[#F5F3FA]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5 text-[#B9A7E8]" aria-hidden="true" />
+              <span>MFBAS Home</span>
+            </Link>
+            <span className="font-heading text-xs font-bold tracking-[0.16em] text-[#B9A7E8]">
+              MFBAS AUTH
+            </span>
+          </div>
+        )}
 
         {/* Active Auth Page Outlet (direction-aware 3D slide & crossfade) */}
         <main className="perspective-stage flex-1">

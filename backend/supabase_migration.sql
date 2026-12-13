@@ -317,3 +317,105 @@ create policy "profiles_select_own"
   using (auth.uid() = id or auth.uid() = parent_id);
 
 notify pgrst, 'reload schema';
+
+-- ============================================================================
+-- 12. Recovery Email (Backup Access) Table, Uniqueness & Sub-Account Guard
+-- ============================================================================
+
+create table if not exists public.account_recovery (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null unique references public.profiles(id) on delete cascade,
+  backup_email text,
+  backup_email_norm text unique,
+  pending_email text,
+  pending_email_norm text,
+  status text not null default 'none' check (status in ('none', 'pending', 'active')),
+  code_hash text,
+  code_purpose text check (code_purpose in ('add', 'change', 'remove')),
+  code_target_inbox text check (code_target_inbox in ('primary', 'backup')),
+  code_expires_at timestamptz,
+  code_attempts integer not null default 0,
+  resend_count_window integer not null default 0,
+  resend_window_started_at timestamptz,
+  last_code_sent_at timestamptz,
+  changes_count_day integer not null default 0,
+  changes_day_started_at timestamptz,
+  activation_at timestamptz,
+  verified_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_account_recovery_backup_norm
+  on public.account_recovery (backup_email_norm)
+  where backup_email_norm is not null;
+
+create index if not exists idx_account_recovery_pending_norm
+  on public.account_recovery (pending_email_norm)
+  where pending_email_norm is not null;
+
+alter table public.account_recovery enable row level security;
+-- account_recovery: NO client policies (backend service_role key only)
+grant all privileges on table public.account_recovery to service_role;
+
+-- Enforce main-account-only & global primary/backup uniqueness atomically at DB level
+create or replace function public.enforce_account_recovery_guard()
+returns trigger
+language plpgsql
+security definer
+as $$
+declare
+  v_account_type text;
+  v_primary_email text;
+begin
+  select account_type, lower(email)
+    into v_account_type, v_primary_email
+    from public.profiles
+    where id = new.user_id;
+
+  if not found then
+    raise exception 'RECOVERY_PROFILE_NOT_FOUND: Profile does not exist.'
+      using errcode = 'P0001';
+  end if;
+
+  if coalesce(v_account_type, 'main') = 'sub' then
+    raise exception 'BACKUP_NOT_FOR_SUB_ACCOUNT: Sub accounts cannot bind a backup recovery email.'
+      using errcode = 'P0001';
+  end if;
+
+  if new.backup_email_norm is not null then
+    if new.backup_email_norm = v_primary_email then
+      raise exception 'BACKUP_SAME_AS_PRIMARY: Backup email must differ from primary email.'
+        using errcode = 'P0001';
+    end if;
+
+    if exists (
+      select 1 from public.profiles p
+      where lower(p.email) = new.backup_email_norm and p.id <> new.user_id
+    ) then
+      raise exception 'BACKUP_EMAIL_CONFLICT: Email already belongs to an existing account.'
+        using errcode = 'P0001';
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_account_recovery_guard on public.account_recovery;
+create trigger trg_account_recovery_guard
+  before insert or update on public.account_recovery
+  for each row
+  execute function public.enforce_account_recovery_guard();
+
+notify pgrst, 'reload schema';
+
+-- Verification SQL (confirm zero rows remain anywhere after Delete Account for <user_id>):
+-- select count(*) from public.profiles where id = '<user_id>';
+-- select count(*) from public.account_recovery where user_id = '<user_id>';
+-- select count(*) from public.keystroke_templates where user_id = '<user_id>';
+-- select count(*) from public.keystroke_sessions where user_id = '<user_id>';
+-- select count(*) from public.otp_codes where user_id = '<user_id>';
+-- select count(*) from public.login_attempts where user_id = '<user_id>';
+-- select count(*) from public.password_resets where user_id = '<user_id>';
+-- select count(*) from public.lockdowns where user_id = '<user_id>';

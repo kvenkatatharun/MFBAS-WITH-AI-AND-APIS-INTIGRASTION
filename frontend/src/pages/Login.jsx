@@ -170,7 +170,12 @@ export default function Login({ initialForgot = false }) {
       setUser(res.user);
       setSubmitting(false);
 
-      showToast(`Welcome back! Band verified: ${res.user.tier}`, 'success');
+      showToast(
+        res.user?.signedInViaBackup
+          ? `Signed in with backup email (${res.user.tier})`
+          : `Welcome back! Band verified: ${res.user.tier}`,
+        'success'
+      );
       navigate(redirectTo, { replace: true });
     } catch (err) {
       setSubmitting(false);
@@ -292,7 +297,7 @@ export default function Login({ initialForgot = false }) {
                         htmlFor="login-identifier"
                         className="mb-1.5 block text-xs font-medium text-[#B9A7E8]"
                       >
-                        Username or Email
+                        Username, Primary or Backup Email
                       </label>
                       <input
                         id="login-identifier"
@@ -301,7 +306,7 @@ export default function Login({ initialForgot = false }) {
                         maxLength={120}
                         value={identifier}
                         onChange={(e) => handleIdentifierChange(e.target.value)}
-                        placeholder="username or email"
+                        placeholder="username, primary or backup email"
                         className="w-full rounded-xl border border-white/15 bg-[#07050D]/65 px-3.5 py-2.5 text-sm text-[#F5F3FA] placeholder:text-[#B9A7E8]/40 focus:border-[#B9A7E8]/60 focus:outline-none"
                       />
                     </div>
@@ -436,8 +441,8 @@ export default function Login({ initialForgot = false }) {
               </button>
             </div>
             <p className="mb-4 text-xs leading-relaxed text-[#B9A7E8]/85">
-              Enter your registered email address. If an account matches, a single-use 15-minute
-              reset link will be delivered via Gmail.
+              Enter your primary or verified backup email address. If an account matches, a
+              single-use 15-minute reset link will be sent via Gmail to your registered inboxes.
             </p>
             <form onSubmit={handleForgotSubmit} className="space-y-4">
               <div className="relative">

@@ -16,7 +16,7 @@ const SubAccountsWindow = lazy(() => import('./SubAccountsWindow'));
  * - Sub accounts see "Linked to <main username>" without nested Add controls
  * - Uses optimistic UI updates with automatic rollback on errors and lazy-loaded drawers/modals
  */
-export default function AccountsCard({ profile, initialSummary = null }) {
+export default function AccountsCard({ profile, initialSummary = null, fillHeight = false }) {
   const { setUser } = useAuth();
   const { showToast } = useToast();
   const perms = useMemo(() => getSubAccountPermissions(profile), [profile]);
@@ -212,9 +212,18 @@ export default function AccountsCard({ profile, initialSummary = null }) {
 
   return (
     <>
-      <GlassCard variant="tile" hoverScale={1.02} maxTilt={4} className="p-5 sm:p-6">
-        <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-          <div className="space-y-1.5">
+      <GlassCard
+        variant="tile"
+        hoverScale={1.015}
+        maxTilt={3}
+        className={`${fillHeight ? 'flex h-full flex-col justify-between rounded-[20px]' : ''} mfbas-hover-lift p-5 sm:p-6`}
+      >
+        <div
+          className={`flex flex-col gap-4 ${
+            fillHeight ? 'h-full justify-between' : 'md:flex-row md:items-center md:justify-between'
+          }`}
+        >
+          <div className="space-y-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <span className="glass-pill inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold tracking-[0.12em] text-[#B9A7E8] uppercase">
                 <Users className="h-3.5 w-3.5" aria-hidden="true" />
@@ -222,8 +231,20 @@ export default function AccountsCard({ profile, initialSummary = null }) {
               </span>
 
               {isMain ? (
-                <span className="glass-pill px-2.5 py-0.5 text-[11px] font-semibold text-[#DCD3FA]">
-                  {slotsUsed} of {maxSlots} sub accounts used
+                <span className="glass-pill inline-flex items-center gap-2 px-3 py-0.5 text-[11px] font-semibold text-[#DCD3FA]">
+                  <span className="inline-flex items-center gap-1" aria-hidden="true">
+                    {[0, 1].map((idx) => (
+                      <span
+                        key={idx}
+                        className={`h-2 w-2 rounded-full transition-opacity ${
+                          idx < slotsUsed ? 'bg-[#B9A7E8]' : 'bg-white/20'
+                        }`}
+                      />
+                    ))}
+                  </span>
+                  <span>
+                    {slotsUsed} of {maxSlots} used
+                  </span>
                 </span>
               ) : (
                 <span className="glass-pill inline-flex items-center gap-1.5 px-3 py-0.5 text-[11px] font-semibold text-[#DCD3FA]">
@@ -235,8 +256,8 @@ export default function AccountsCard({ profile, initialSummary = null }) {
 
             {isMain ? (
               <>
-                <p className="text-xs text-[#E5DFF5]/85">
-                  Create up to {maxSlots} independent sub accounts that sign in via OTP ZEN (or add desktop Keystroke later).
+                <p className="text-sm leading-relaxed text-[#E5DFF5]/80">
+                  Create up to {maxSlots} sub accounts with your exact {perms.role} role and sign into them directly or via OTP ZEN.
                 </p>
                 {/* GPU-only scaleX slot progress bar */}
                 <div className="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-white/10">
@@ -250,8 +271,8 @@ export default function AccountsCard({ profile, initialSummary = null }) {
                 </div>
               </>
             ) : (
-              <p className="text-xs text-[#E5DFF5]/85">
-                This sub account belongs to <strong>{parentName}</strong>. Sub accounts manage their own login, OTP ZEN, avatar, analytics, and lockdowns cleanly.
+              <p className="text-sm leading-relaxed text-[#E5DFF5]/80">
+                This sub account belongs to <strong>{parentName}</strong>.
               </p>
             )}
           </div>
@@ -274,7 +295,7 @@ export default function AccountsCard({ profile, initialSummary = null }) {
                   <span>+ ADD ACCOUNT</span>
                 </button>
                 {atLimit && (
-                  <span className="text-center text-[10px] font-medium text-[#E8B8C8]">
+                  <span className="text-center text-[11px] font-medium text-[#E8B8C8]">
                     Limit reached ({slotsUsed} of {maxSlots})
                   </span>
                 )}

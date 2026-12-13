@@ -15,12 +15,15 @@ from services.email_templates import (
     build_account_deleted_email,
     build_email_change_notice_email,
     build_email_change_otp_email,
+    build_forgot_password_email,
     build_keystroke_reset_email,
     build_lockdown_email,
     build_login_email,
     build_otp_email,
     build_password_changed_email,
     build_profile_updated_email,
+    build_recovery_code_email,
+    build_recovery_status_alert_email,
     build_register_email,
     build_sub_account_added_notice_email,
     build_sub_account_created_email,
@@ -39,7 +42,26 @@ _OTP_STATUS_LOCK = threading.Lock()
 _OTP_STATUS: dict[str, dict[str, object]] = {}
 
 
-def _status_keys(user: dict) -> list[str]:
+def _mask_addr(email: str | None) -> str:
+    raw = str(email or "").strip()
+    if "@" not in raw:
+        return ""
+    local, domain = raw.split("@", 1)
+    if not local:
+        return f"***@{domain}"
+    prefix = local[:1] if len(local) == 1 else local[:2]
+    return f"{prefix}***@{domain}"
+
+
+def _resolve_backup_email_best_effort(user: dict, ctx: dict | None = None) -> str | None:
+    """Reads pre-resolved backup_email synchronously with zero network blocking on the caller thread."""
+    explicit = (ctx or {}).get("backup_email") or user.get("_backup_email") or user.get("backup_email")
+    if explicit:
+        return str(explicit).strip().lower()
+    return None
+
+
+def _status_keys(user: dict, backup_email: str | None = None) -> list[str]:
     keys = []
     if user.get("id"):
         keys.append(f"uid:{str(user['id']).lower()}")
@@ -47,6 +69,8 @@ def _status_keys(user: dict) -> list[str]:
         keys.append(f"id:{str(user['username']).strip().lower()}")
     if user.get("email"):
         keys.append(f"id:{str(user['email']).strip().lower()}")
+    if backup_email:
+        keys.append(f"id:{str(backup_email).strip().lower()}")
     return keys
 
 
@@ -180,14 +204,26 @@ def send_register_email(user: dict) -> bool:
 
 
 def send_login_email(user: dict, ctx: dict | None = None) -> bool:
-    """Sends welcome-back alert after verified login (throttled per user every 60s)."""
+    """Sends welcome-back alert after verified login (both primary & verified backup inboxes)."""
     recipient = user.get("email")
     if not recipient or not is_mail_configured():
         return False
     user_key = str(user.get("id") or recipient).lower()
     if not _allow_login_email(user_key):
         return False
-    subject, html_body, text_body = build_login_email(user, ctx)
+
+    backup_email = _resolve_backup_email_best_effort(user, ctx)
+    base_ctx = dict(ctx or {})
+    if backup_email and backup_email.lower() != recipient.lower():
+        prim_ctx = {**base_ctx, "copy_notice": f"Copy also sent to backup {_mask_addr(backup_email)}"}
+        bak_ctx = {**base_ctx, "copy_notice": f"Backup inbox alert for primary {_mask_addr(recipient)}"}
+        s1, h1, t1 = build_login_email(user, prim_ctx)
+        s2, h2, t2 = build_login_email(user, bak_ctx)
+        ok1 = _enqueue("login_success", recipient, s1, h1, t1)
+        ok2 = _enqueue("login_success_backup", backup_email, s2, h2, t2)
+        return ok1 or ok2
+
+    subject, html_body, text_body = build_login_email(user, base_ctx)
     return _enqueue("login_success", recipient, subject, html_body, text_body)
 
 
@@ -203,37 +239,89 @@ def send_account_deleted_email(user: dict, ctx: dict | None = None) -> bool:
 
 
 def send_keystroke_reset_email(user: dict, ctx: dict | None = None) -> bool:
-    """Sends keystroke re-enrollment confirmation when NOTIFY_ON_KEYSTROKE_RESET is true."""
+    """Sends keystroke re-enrollment confirmation when NOTIFY_ON_KEYSTROKE_RESET is true (dual inboxes)."""
     if not Config.NOTIFY_ON_KEYSTROKE_RESET:
         return False
     recipient = user.get("email")
     if not recipient or not is_mail_configured():
         return False
-    subject, html_body, text_body = build_keystroke_reset_email(user, ctx)
+    backup_email = _resolve_backup_email_best_effort(user, ctx)
+    base_ctx = dict(ctx or {})
+    if backup_email and backup_email.lower() != recipient.lower():
+        s1, h1, t1 = build_keystroke_reset_email(
+            user, {**base_ctx, "copy_notice": f"Copy also sent to backup {_mask_addr(backup_email)}"}
+        )
+        s2, h2, t2 = build_keystroke_reset_email(
+            user, {**base_ctx, "copy_notice": f"Primary inbox: {_mask_addr(recipient)}"}
+        )
+        ok1 = _enqueue("keystroke_reset", recipient, s1, h1, t1)
+        ok2 = _enqueue("keystroke_reset_backup", backup_email, s2, h2, t2)
+        return ok1 or ok2
+    subject, html_body, text_body = build_keystroke_reset_email(user, base_ctx)
     return _enqueue("keystroke_reset", recipient, subject, html_body, text_body)
 
 
 def send_password_changed_email(user: dict, ctx: dict | None = None) -> bool:
-    """Sends password change confirmation when NOTIFY_ON_PASSWORD_CHANGED is true."""
+    """Sends password change confirmation when NOTIFY_ON_PASSWORD_CHANGED is true (dual inboxes)."""
     if not Config.NOTIFY_ON_PASSWORD_CHANGED:
         return False
     recipient = user.get("email")
     if not recipient or not is_mail_configured():
         return False
-    subject, html_body, text_body = build_password_changed_email(user, ctx)
+    backup_email = _resolve_backup_email_best_effort(user, ctx)
+    base_ctx = dict(ctx or {})
+    if backup_email and backup_email.lower() != recipient.lower():
+        s1, h1, t1 = build_password_changed_email(
+            user, {**base_ctx, "copy_notice": f"Copy also sent to backup {_mask_addr(backup_email)}"}
+        )
+        s2, h2, t2 = build_password_changed_email(
+            user, {**base_ctx, "copy_notice": f"Primary inbox: {_mask_addr(recipient)}"}
+        )
+        ok1 = _enqueue("password_changed", recipient, s1, h1, t1)
+        ok2 = _enqueue("password_changed_backup", backup_email, s2, h2, t2)
+        return ok1 or ok2
+    subject, html_body, text_body = build_password_changed_email(user, base_ctx)
     return _enqueue("password_changed", recipient, subject, html_body, text_body)
 
 
-# Dispatch 5-digit OTP ZEN login code in background thread & track queued/sent/failed delivery state
+# Dispatch 5-digit OTP ZEN login code in background thread to BOTH primary & verified backup inboxes
 def send_otp_email(user: dict, code: str, ctx: dict | None = None, on_failure=None) -> bool:
     """Dispatches OTP ZEN verification code on warm worker pool (never blocks, never logs code)."""
     recipient = user.get("email")
-    keys = _status_keys(user)
+    backup_email = _resolve_backup_email_best_effort(user, ctx)
+    keys = _status_keys(user, backup_email=backup_email)
     if not recipient or not is_mail_configured():
         _set_otp_status(keys, "failed", reason="MailNotConfigured")
         return False
     _set_otp_status(keys, "queued")
-    subject, html_body, text_body = build_otp_email(user, code, ctx)
+    base_ctx = dict(ctx or {})
+
+    if backup_email and backup_email.lower() != recipient.lower():
+        s1, h1, t1 = build_otp_email(
+            user,
+            code,
+            {**base_ctx, "copy_notice": f"Code also sent to backup {_mask_addr(backup_email)}"},
+        )
+        s2, h2, t2 = build_otp_email(
+            user,
+            code,
+            {**base_ctx, "copy_notice": f"Primary inbox: {_mask_addr(recipient)}"},
+        )
+        ok1 = _enqueue(
+            "otp_zen_code",
+            recipient,
+            s1,
+            h1,
+            t1,
+            on_failure=on_failure,
+            status_keys=keys,
+        )
+        ok2 = _enqueue("otp_zen_code_backup", backup_email, s2, h2, t2)
+        if not ok1 and not ok2:
+            _set_otp_status(keys, "failed", reason="EnqueueFailed")
+        return ok1 or ok2
+
+    subject, html_body, text_body = build_otp_email(user, code, base_ctx)
     queued = _enqueue(
         "otp_zen_code",
         recipient,
@@ -276,12 +364,106 @@ def send_email_change_notice_email(user: dict, old_email: str, new_email: str, c
 
 
 def send_lockdown_email(user: dict, ctx: dict | None = None) -> bool:
-    """Dispatches Security Lockdown email asynchronously cleanly without delaying 423 response."""
+    """Dispatches Security Lockdown email asynchronously to primary AND verified backup inbox (same tokens work from either)."""
     recipient = user.get("email")
     if not recipient or not is_mail_configured():
         return False
-    subject, html_body, text_body = build_lockdown_email(user, ctx)
+    backup_email = _resolve_backup_email_best_effort(user, ctx)
+    base_ctx = dict(ctx or {})
+    if backup_email and backup_email.lower() != recipient.lower():
+        s1, h1, t1 = build_lockdown_email(
+            user, {**base_ctx, "copy_notice": f"Alert also sent to backup {_mask_addr(backup_email)}"}
+        )
+        s2, h2, t2 = build_lockdown_email(
+            user, {**base_ctx, "copy_notice": f"Primary inbox: {_mask_addr(recipient)}"}
+        )
+        ok1 = _enqueue("security_lockdown", recipient, s1, h1, t1)
+        ok2 = _enqueue("security_lockdown_backup", backup_email, s2, h2, t2)
+        return ok1 or ok2
+    subject, html_body, text_body = build_lockdown_email(user, base_ctx)
     return _enqueue("security_lockdown", recipient, subject, html_body, text_body)
+
+
+def send_forgot_password_dual_email(
+    primary_email: str,
+    reset_url: str,
+    backup_email: str | None = None,
+) -> bool:
+    """Sends password-reset link to primary inbox and verified backup inbox (other inbox masked)."""
+    if not primary_email or not is_mail_configured():
+        return False
+    if backup_email and backup_email.lower() != primary_email.lower():
+        s1, h1, t1 = build_forgot_password_email(
+            reset_url,
+            copy_notice=f"Security copy: also sent to your verified backup email ({_mask_addr(backup_email)}).",
+        )
+        s2, h2, t2 = build_forgot_password_email(
+            reset_url,
+            copy_notice=f"Security copy for primary account ({_mask_addr(primary_email)}).",
+        )
+        ok1 = _enqueue("forgot_password_primary", primary_email, s1, h1, t1)
+        ok2 = _enqueue("forgot_password_backup", backup_email, s2, h2, t2)
+        return ok1 or ok2
+    s, h, t = build_forgot_password_email(reset_url)
+    return _enqueue("forgot_password", primary_email, s, h, t)
+
+
+def send_recovery_code_email(
+    user: dict,
+    code: str,
+    target_email: str,
+    purpose: str = "add",
+    ctx: dict | None = None,
+) -> bool:
+    """Sends 5-digit Backup Recovery add/change/remove verification code to the designated inbox."""
+    if not target_email or not is_mail_configured():
+        return False
+    subject, html_body, text_body = build_recovery_code_email(
+        user, code, _mask_addr(target_email), purpose=purpose, ctx=ctx
+    )
+    return _enqueue(f"backup_code_{purpose}", target_email, subject, html_body, text_body)
+
+
+def send_recovery_status_alert_email(
+    user: dict,
+    event_type: str,
+    new_backup_email: str | None = None,
+    old_backup_email: str | None = None,
+    ctx: dict | None = None,
+) -> bool:
+    """Sends backup recovery change/verify/remove alerts to primary and backup inbox(es)."""
+    primary_email = user.get("email")
+    if not primary_email or not is_mail_configured():
+        return False
+
+    affected = new_backup_email or old_backup_email
+    masked_affected = _mask_addr(affected)
+    masked_primary = _mask_addr(primary_email)
+
+    s_p, h_p, t_p = build_recovery_status_alert_email(
+        user,
+        event_type=event_type,
+        masked_backup=masked_affected,
+        masked_other=f"Primary: {masked_primary}",
+        ctx=ctx,
+    )
+    sent = _enqueue(f"backup_alert_{event_type}_primary", primary_email, s_p, h_p, t_p)
+
+    recipients: list[str] = []
+    for addr in (new_backup_email, old_backup_email):
+        if addr and addr.lower() != primary_email.lower() and addr.lower() not in [r.lower() for r in recipients]:
+            recipients.append(addr)
+
+    for addr in recipients:
+        s_b, h_b, t_b = build_recovery_status_alert_email(
+            user,
+            event_type=event_type,
+            masked_backup=_mask_addr(addr),
+            masked_other=f"Primary: {masked_primary}",
+            ctx=ctx,
+        )
+        sent = _enqueue(f"backup_alert_{event_type}_backup", addr, s_b, h_b, t_b) or sent
+    return sent
 
 
 def send_sub_account_created_email(

@@ -62,9 +62,15 @@ from services.lockdown import (
 )
 from services.mailer import send_password_reset_email
 from services.notify import (
+    send_forgot_password_dual_email,
     send_login_email,
     send_password_changed_email,
     send_register_email,
+)
+from services.recovery import (
+    get_active_backup_email,
+    is_email_taken_globally,
+    resolve_profile_by_identifier,
 )
 from services.supabase_client import (
     classify_supabase_error,
@@ -510,7 +516,7 @@ def register():
 
     try:
         existing_u = admin.table("profiles").select("id").eq("username", username).limit(1).execute()
-        existing_e = admin.table("profiles").select("id").eq("email", email).limit(1).execute()
+        taken, _conflict = is_email_taken_globally(admin, email)
     except Exception as exc:
         current_app.logger.warning(f"profiles_query_failed: {type(exc).__name__}")
         status, code, msg = classify_supabase_error(
@@ -518,7 +524,7 @@ def register():
         )
         return _error(status, code, msg)
 
-    if (existing_u.data or []) or (existing_e.data or []):
+    if (existing_u.data or []) or taken:
         return _error(409, "ACCOUNT_EXISTS", "Username or email is already registered.")
 
     try:
@@ -658,13 +664,7 @@ def login():
     identifier = data.identifier.strip()
 
     try:
-        query = admin.table("profiles").select(
-            "id,username,email,role,tier,tier_locked,enrollment_status,avatar_path,account_type,parent_id,session_version,last_login_at,created_at"
-        )
-        if "@" in identifier:
-            res = query.eq("email", identifier.lower()).limit(1).execute()
-        else:
-            res = query.eq("username", identifier).limit(1).execute()
+        profile, backup_email, via_backup = resolve_profile_by_identifier(admin, identifier)
     except Exception as exc:
         current_app.logger.warning(f"login_profiles_query_failed: {type(exc).__name__}")
         status, code, msg = classify_supabase_error(
@@ -672,7 +672,6 @@ def login():
         )
         return _error(status, code, msg)
 
-    profile = (res.data or [None])[0]
     user_id = profile["id"] if profile else None
 
     # 0. Active server lockdown guard: reject immediately with 423 and skip all remaining checks
@@ -878,6 +877,8 @@ def login():
 
     # 9. Pass -> adapt template (0.85 * old + 0.15 * cur), re-encrypt with fresh nonce, never alter band/enrolled_wpm
     _record_attempt(admin, user_id, ip, True, format_attempt_reason("VERIFIED", device_class))
+    if via_backup:
+        _record_attempt(admin, user_id, ip, True, format_attempt_reason("LOGIN_VIA_BACKUP", device_class))
     save_keystroke_session_async(
         admin, user_id=user_id, kind="login", passed=True, events=raw_events,
         total_key_presses=data.totalKeyPresses, wpm=server_wpm,
@@ -905,7 +906,7 @@ def login():
         current_app.logger.warning("template_ema_persist_skipped")
 
     profile["last_login_at"] = now_iso
-    session_jwt, csrf_token = issue_session_tokens(profile)
+    session_jwt, csrf_token = issue_session_tokens(profile, via_backup=via_backup)
     enrolled_wpm_val = float(tpl_row.get("enrolled_wpm") or template.get("enrolled_wpm") or server_wpm)
 
     acct_type = "sub" if is_sub_account(profile) else "main"
@@ -932,6 +933,7 @@ def login():
                     "parentUsername": parent_username,
                     "switchedFromPrimary": False,
                     "subSlot": None,
+                    "signedInViaBackup": bool(via_backup),
                     "avatarPath": profile.get("avatar_path"),
                     "avatarUpdatedAt": profile.get("avatar_updated_at"),
                     "enrolledWpm": round(enrolled_wpm_val, 1),
@@ -945,8 +947,20 @@ def login():
         200,
     )
     _set_session_cookies(resp, session_jwt, csrf_token)
-    # Non-blocking background login notification (throttled per user every 60s)
-    send_login_email(profile, {"ip": ip, "user_agent": request.headers.get("User-Agent", ""), "device_class": device_class, "band_start": int(band_start), "band_end": None if math.isinf(band_end) else int(band_end), "auth_method": "keystroke"})
+    # Non-blocking background login notification to BOTH primary & backup inbox (throttled per user every 60s)
+    send_login_email(
+        profile,
+        {
+            "ip": ip,
+            "user_agent": request.headers.get("User-Agent", ""),
+            "device_class": device_class,
+            "band_start": int(band_start),
+            "band_end": None if math.isinf(band_end) else int(band_end),
+            "auth_method": "keystroke",
+            "backup_email": backup_email,
+            "via_backup": via_backup,
+        },
+    )
     return resp
 
 
@@ -978,6 +992,7 @@ def me():
                     auth_method=getattr(g, "auth_method", "keystroke"),
                     switch_context=switch_ctx,
                     parent_username=parent_username,
+                    signed_in_via_backup=getattr(g, "signed_in_via_backup", False),
                 ),
             }
         ),
@@ -1017,6 +1032,7 @@ def session_state():
                     auth_method=auth_method,
                     switch_context=switch_ctx,
                     parent_username=parent_username,
+                    signed_in_via_backup=getattr(g, "signed_in_via_backup", False),
                 ),
             }
         ),
@@ -1038,8 +1054,7 @@ def forgot_password():
 
     try:
         admin = get_admin_client()
-        res = admin.table("profiles").select("id,email").eq("email", email).limit(1).execute()
-        profile = (res.data or [None])[0]
+        profile, backup_email, _via_backup = resolve_profile_by_identifier(admin, email)
         if profile:
             raw_token = secrets.token_urlsafe(32)
             token_hash = hash_token(raw_token)
@@ -1056,7 +1071,11 @@ def forgot_password():
             ).execute()
 
             reset_url = f"{Config.FRONTEND_URL}/reset-password?token={raw_token}"
-            send_password_reset_email(profile["email"], reset_url)
+            if backup_email:
+                send_forgot_password_dual_email(profile["email"], reset_url, backup_email=backup_email)
+            else:
+                # Preserve direct mailer path cleanly when no backup email is bound
+                send_password_reset_email(profile["email"], reset_url)
     except Exception:
         current_app.logger.warning("forgot_password_delivery_issue")
 
@@ -1114,14 +1133,21 @@ def reset_password():
     now_iso = datetime.now(timezone.utc).isoformat()
     admin.table("password_resets").update({"used_at": now_iso}).eq("id", row["id"]).execute()
 
-    prof_res = admin.table("profiles").select("username,email,session_version").eq("id", user_id).limit(1).execute()
+    prof_res = admin.table("profiles").select("id,username,email,account_type,parent_id,session_version").eq("id", user_id).limit(1).execute()
     prof = (prof_res.data or [None])[0]
     if prof:
         admin.table("profiles").update(
             {"session_version": int(prof.get("session_version", 1)) + 1}
         ).eq("id", user_id).execute()
-        # Non-blocking background password-changed confirmation
-        send_password_changed_email(prof, {"ip": _client_ip(), "user_agent": request.headers.get("User-Agent", "")})
+        # Non-blocking background password-changed confirmation (primary + verified backup)
+        send_password_changed_email(
+            prof,
+            {
+                "ip": _client_ip(),
+                "user_agent": request.headers.get("User-Agent", ""),
+                "backup_email": get_active_backup_email(admin, user_id),
+            },
+        )
 
     resp = make_response(
         jsonify({"message": "Password updated. Sign in with your new password and keystroke rhythm."}),

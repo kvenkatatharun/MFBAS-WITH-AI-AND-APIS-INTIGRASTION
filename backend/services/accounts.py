@@ -89,6 +89,7 @@ def serialize_session_user(
     auth_method: str = "keystroke",
     switch_context: dict | None = None,
     parent_username: str | None = None,
+    signed_in_via_backup: bool = False,
 ) -> dict[str, Any]:
     """Shapes consistent public user DTO across /login, /otp/verify, /me, /session, and /accounts/switch."""
     enrollment_status = profile.get("enrollment_status") or "full"
@@ -120,6 +121,7 @@ def serialize_session_user(
         "parentUsername": resolved_parent_username if acct_type == "sub" else None,
         "switchedFromPrimary": active_switch,
         "subSlot": int(switch_context["slot"]) if active_switch and switch_context.get("slot") else None,
+        "signedInViaBackup": bool(signed_in_via_backup) and acct_type == "main",
         "avatarPath": profile.get("avatar_path"),
         "avatarUpdatedAt": profile.get("avatar_updated_at"),
         "bandStart": band_start_val,
@@ -468,9 +470,11 @@ def create_sub_account(
                 f"You already have {Config.MAX_SUB_ACCOUNTS} sub accounts.",
             )
 
+        from services.recovery import is_email_taken_globally
+
         existing_u = admin.table("profiles").select("id").eq("username", clean_username).limit(1).execute()
-        existing_e = admin.table("profiles").select("id").eq("email", clean_email).limit(1).execute()
-        if (existing_u.data or []) or (existing_e.data or []):
+        taken, _reason = is_email_taken_globally(admin, clean_email)
+        if (existing_u.data or []) or taken:
             raise SubAccountRuleError(409, "ACCOUNT_EXISTS", "Username or email is already registered.")
 
         created = admin.auth.admin.create_user(
@@ -575,6 +579,7 @@ def delete_user_full_cleanup(
 
     cleanup_steps = (
         ("lockdowns", lambda: admin.table("lockdowns").delete().eq("user_id", target_id).execute()),
+        ("account_recovery", lambda: admin.table("account_recovery").delete().eq("user_id", target_id).execute()),
         ("keystroke_templates", lambda: admin.table("keystroke_templates").delete().eq("user_id", target_id).execute()),
         ("keystroke_sessions", lambda: admin.table("keystroke_sessions").delete().eq("user_id", target_id).execute()),
         ("otp_codes", lambda: admin.table("otp_codes").delete().eq("user_id", target_id).execute()),

@@ -201,14 +201,21 @@ export default function AvatarUploader({ username, onAvatarChanged, compact = fa
   const activePhotoSrc = optimisticPreview || avatarUrl;
 
   return (
-    <div className="flex flex-wrap items-center gap-3 sm:gap-4">
-      {/* Visually hidden file input (NOT display:none) so .click() reliably fires on all browsers */}
+    <div
+      className={
+        compact
+          ? 'flex flex-wrap items-center gap-3 sm:gap-4'
+          : 'flex flex-col items-center gap-2.5'
+      }
+    >
+      {/* Bulletproof visually hidden file input (never prints browser "No file chosen" text) */}
       <input
         ref={fileInputRef}
         type="file"
+        tabIndex={-1}
         accept="image/png,image/jpeg,image/webp"
         onChange={handleFileChange}
-        className="sr-only"
+        className="mfbas-file-hidden"
         aria-label="Upload profile photo from device"
       />
 
@@ -228,10 +235,10 @@ export default function AvatarUploader({ username, onAvatarChanged, compact = fa
           onFileAccepted={validateAndOpenCrop}
           className="flex-col px-2.5 py-2"
         >
-          <AvatarRings status={ringStatus} mode="profile" className="p-5 sm:p-7">
+          <AvatarRings status={ringStatus} mode="profile" className="p-5 sm:p-6">
             <UserAvatar src={activePhotoSrc} username={username} size="fill" />
           </AvatarRings>
-          <span className="mt-0.5 text-[10px] font-medium tracking-wide text-[#B9A7E8]/75">
+          <span className="mt-0.5 text-[11px] font-medium tracking-wide text-[#B9A7E8]/80">
             Drag &amp; drop or click photo
           </span>
         </AvatarDropzone>
@@ -246,7 +253,7 @@ export default function AvatarUploader({ username, onAvatarChanged, compact = fa
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           onClick={() => setMenuOpen((o) => !o)}
-          className="glass-pill inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#F5F3FA] hover:border-[#B9A7E8]/60 disabled:opacity-50"
+          className="glass-pill inline-flex min-h-[44px] items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#F5F3FA] hover:border-[#B9A7E8]/60 disabled:opacity-50"
         >
           {uploading || removing ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-[#B9A7E8]" aria-hidden="true" />

@@ -27,6 +27,11 @@ const REASON_MAP = {
   SHIFT_SUB_2_TO_PRIMARY: { label: 'Sub Account 2 -> Primary', method: 'Account Switch' },
   RETURNED_FROM_SUB_1: { label: 'Sub Account 1 -> Primary', method: 'Account Switch' },
   RETURNED_FROM_SUB_2: { label: 'Sub Account 2 -> Primary', method: 'Account Switch' },
+  BACKUP_ADDED: { label: 'Backup recovery added', method: 'Recovery' },
+  BACKUP_VERIFIED: { label: 'Backup recovery verified', method: 'Recovery' },
+  BACKUP_CHANGED: { label: 'Backup email changed', method: 'Recovery' },
+  BACKUP_REMOVED: { label: 'Backup recovery removed', method: 'Recovery' },
+  LOGIN_VIA_BACKUP: { label: 'Signed in via backup email', method: 'Backup Access' },
   ACCOUNT_LOCKED: { label: 'Login temporarily locked', method: 'Security' },
 };
 
@@ -95,26 +100,45 @@ function DeviceIcon({ deviceClass }) {
 export default function RecentAttemptsList({ attempts = [], loading = false }) {
   const rows = attempts.slice(0, 10).map(parseAttempt);
 
-  if (!loading && rows.length === 0) {
-    return <p className="text-xs text-[#B9A7E8]/70">No recent login attempts logged.</p>;
+  if (loading) {
+    return (
+      <div className="space-y-2.5 py-1" aria-busy="true">
+        {[0, 1, 2].map((idx) => (
+          <div
+            key={idx}
+            className="glass-tile flex animate-pulse items-center justify-between gap-3 rounded-xl px-4 py-3"
+          >
+            <div className="space-y-1.5">
+              <div className="h-3.5 w-40 rounded bg-white/15" />
+              <div className="h-2.5 w-24 rounded bg-white/10" />
+            </div>
+            <div className="h-5 w-14 rounded-full bg-white/15" />
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  if (rows.length === 0) {
+    return <p className="text-sm text-[#B9A7E8]/75">No recent login attempts logged.</p>;
   }
 
   return (
-    <div className="max-h-72 overflow-y-auto pr-1">
+    <div className="mfbas-content-fade max-h-[360px] overflow-y-auto pr-1">
       {/* Desktop Table */}
       <table className="hidden w-full border-collapse text-left text-xs md:table">
         <thead className="sticky top-0 z-10 bg-[#140E26]/95 text-[10px] tracking-wider text-[#B9A7E8]/80 uppercase">
           <tr className="border-b border-white/10">
-            <th className="py-2 pr-2 font-semibold">Event</th>
-            <th className="px-2 py-2 font-semibold">Method</th>
-            <th className="px-2 py-2 font-semibold">Device</th>
-            <th className="px-2 py-2 font-semibold">When</th>
-            <th className="py-2 pl-2 text-right font-semibold">Result</th>
+            <th className="py-2.5 pr-2 font-semibold">Event</th>
+            <th className="px-2 py-2.5 font-semibold">Method</th>
+            <th className="px-2 py-2.5 font-semibold">Device</th>
+            <th className="px-2 py-2.5 font-semibold">When</th>
+            <th className="py-2.5 pl-2 text-right font-semibold">Result</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-white/10">
           {rows.map((item) => (
-            <tr key={item.id} className="hover:bg-white/[0.03]">
+            <tr key={item.id} className="mfbas-row-enter hover:bg-white/[0.03]">
               <td className="py-2.5 pr-2 font-medium text-[#F5F3FA]">
                 <div>{item.label}</div>
                 <div className="text-[10px] text-[#B9A7E8]/65">IP {item.ip}</div>
@@ -150,7 +174,7 @@ export default function RecentAttemptsList({ attempts = [], loading = false }) {
       {/* Mobile Stacked Cards (zero horizontal scroll) */}
       <div className="space-y-2 md:hidden">
         {rows.map((item) => (
-          <div key={item.id} className="glass-tile space-y-1.5 p-3 text-xs">
+          <div key={item.id} className="glass-tile mfbas-row-enter space-y-1.5 p-3.5 text-xs">
             <div className="flex items-start justify-between gap-2">
               <div className="font-medium text-[#F5F3FA]">{item.label}</div>
               <span

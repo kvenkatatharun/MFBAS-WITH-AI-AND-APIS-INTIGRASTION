@@ -485,3 +485,136 @@ body.glass-focus-active
     transition: none !important;
   }
 }
+
+/* ==========================================================================
+   Dashboard Unified 20px Cards, Safe Responsive Grid, GPU-Only Animations
+   ========================================================================== */
+
+@keyframes mfbasBreathingDot {
+  0%,
+  100% {
+    opacity: 0.6;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+}
+
+@keyframes mfbasVioletPulse {
+  0% {
+    opacity: 0.92;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes mfbasRowSlideIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes mfbasContentFade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.mfbas-breathing-dot {
+  animation: mfbasBreathingDot 2.3s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.mfbas-violet-pulse {
+  animation: mfbasVioletPulse 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.mfbas-row-enter {
+  animation: mfbasRowSlideIn 320ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.mfbas-content-fade {
+  animation: mfbasContentFade 260ms ease-out both;
+}
+
+/* Pause decorative loop animations whenever browser tab is backgrounded */
+body.mfbas-tab-hidden .mfbas-breathing-dot,
+body.mfbas-tab-hidden .mfbas-ring-1,
+body.mfbas-tab-hidden .mfbas-ring-2,
+body.mfbas-tab-hidden .mfbas-ring-3,
+body.mfbas-tab-hidden .mfbas-ring-glow {
+  animation-play-state: paused !important;
+}
+
+/* Hover lift applies strictly on fine-pointer desktop devices (none on touch) */
+@media (hover: hover) and (pointer: fine) {
+  .mfbas-hover-lift {
+    transition:
+      transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 220ms ease,
+      opacity 220ms ease;
+  }
+  .mfbas-hover-lift:hover {
+    transform: translate3d(0, -2px, 0) scale(1.012);
+  }
+}
+
+/* Calm Danger Zone container (muted rose boundary, zero glow) */
+.mfbas-danger-zone {
+  position: relative;
+  border-radius: 20px;
+  background: linear-gradient(155deg, rgba(42, 18, 30, 0.56), rgba(14, 9, 18, 0.88));
+  border: 1px solid rgba(196, 115, 142, 0.38);
+}
+
+/* Bulletproof visually hidden helper so native <input type="file"> never prints "No file chosen" */
+.mfbas-file-hidden {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* Responsive auto-fit stats grid using CSS clamp() */
+.mfbas-stats-grid {
+  display: grid;
+  gap: clamp(1rem, 2vw, 1.5rem);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mfbas-breathing-dot,
+  .mfbas-violet-pulse,
+  .mfbas-row-enter,
+  .mfbas-content-fade,
+  .mfbas-hover-lift {
+    animation: none !important;
+    transition: opacity 160ms ease !important;
+    transform: none !important;
+  }
+}

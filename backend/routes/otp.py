@@ -44,6 +44,7 @@ from services.otp import (
     is_valid_otp_format,
     verify_otp_hash,
 )
+from services.recovery import resolve_profile_by_identifier
 from services.supabase_client import (
     classify_supabase_error,
     get_admin_client,
@@ -87,16 +88,9 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
 
 
 def _resolve_profile(admin, identifier: str):
-    """Fetches profile + email + enrollment_status + avatar_path + edit metadata in a single round trip."""
-    ident = identifier.strip()
-    query = admin.table("profiles").select(
-        "id,username,display_name,bio,email,role,tier,tier_locked,enrollment_status,avatar_path,avatar_updated_at,account_type,parent_id,session_version,last_login_at,created_at"
-    )
-    if "@" in ident:
-        res = query.eq("email", ident.lower()).limit(1).execute()
-    else:
-        res = query.eq("username", ident).limit(1).execute()
-    return (res.data or [None])[0]
+    """Fetches profile + optional verified backup email across username, primary, or backup email."""
+    prof, _backup, _via = resolve_profile_by_identifier(admin, identifier)
+    return prof
 
 
 def _otp_pepper() -> str:
@@ -221,6 +215,7 @@ def _issue_and_send_otp(
     ip: str,
     device_class: str,
     has_active_codes: bool = True,
+    backup_email: str | None = None,
 ) -> tuple[bool, object]:
     """
     Generates 5-digit OTP hash, saves it cleanly in otp_codes, invalidates older unused rows
@@ -274,7 +269,12 @@ def _issue_and_send_otp(
     queued = send_otp_email(
         profile,
         code,
-        ctx={"ip": ip, "user_agent": user_agent, "device_class": device_class},
+        ctx={
+            "ip": ip,
+            "user_agent": user_agent,
+            "device_class": device_class,
+            "backup_email": backup_email,
+        },
         on_failure=lambda cid=code_id: _invalidate_code_by_id(admin, cid),
     )
     t_q_ms = round((time.perf_counter() - t_q0) * 1000.0, 1)
@@ -330,12 +330,12 @@ def otp_request():
         ok_pw = verify_user_password(target_email, data.password)
         return ok_pw, round((time.perf_counter() - ts) * 1000.0, 1)
 
-    # Wave 1: profile lookup + (when identifier is an email) GoTrue password check in parallel
+    # Wave 1: profile lookup (username, primary email, or backup email) + early GoTrue check in parallel
     t_prof0 = time.perf_counter()
-    f_prof = _CHECK_POOL.submit(_resolve_profile, admin, identifier)
+    f_prof = _CHECK_POOL.submit(resolve_profile_by_identifier, admin, identifier)
     f_pw_early = _CHECK_POOL.submit(_run_pw, email_hint) if email_hint else None
     try:
-        profile = f_prof.result()
+        profile, backup_email, _via_backup_req = f_prof.result()
     except Exception as exc:
         status, err_code, msg = classify_supabase_error(
             exc, default_code="DATABASE_ERROR", default_message="Unable to look up account."
@@ -422,7 +422,14 @@ def otp_request():
                 )
 
     has_active = any(r.get("used_at") is None for r in recent_hour)
-    ok, result = _issue_and_send_otp(admin, profile, ip, device_class, has_active_codes=has_active)
+    ok, result = _issue_and_send_otp(
+        admin,
+        profile,
+        ip,
+        device_class,
+        has_active_codes=has_active,
+        backup_email=backup_email,
+    )
     if not ok:
         return result
 
@@ -500,7 +507,7 @@ def otp_resend():
     device_class = classify_device(request)
 
     try:
-        profile = _resolve_profile(admin, data.identifier.strip())
+        profile, backup_email, _via_backup_rs = resolve_profile_by_identifier(admin, data.identifier.strip())
     except Exception as exc:
         status, err_code, msg = classify_supabase_error(
             exc, default_code="DATABASE_ERROR", default_message="Unable to look up account."
@@ -556,7 +563,14 @@ def otp_resend():
         )
 
     has_active = any(r.get("used_at") is None for r in recent_hour)
-    ok, result = _issue_and_send_otp(admin, profile, ip, device_class, has_active_codes=has_active)
+    ok, result = _issue_and_send_otp(
+        admin,
+        profile,
+        ip,
+        device_class,
+        has_active_codes=has_active,
+        backup_email=backup_email,
+    )
     if not ok:
         return result
 
@@ -588,7 +602,7 @@ def otp_verify():
     submitted_code = data.code.strip()
 
     try:
-        profile = _resolve_profile(admin, data.identifier.strip())
+        profile, backup_email, via_backup = resolve_profile_by_identifier(admin, data.identifier.strip())
     except Exception as exc:
         status, err_code, msg = classify_supabase_error(
             exc, default_code="DATABASE_ERROR", default_message="Unable to verify code right now."
@@ -764,8 +778,10 @@ def otp_verify():
 
     profile["last_login_at"] = now_iso
     _record_attempt(admin, user_id, ip, True, format_attempt_reason("VERIFIED_OTP_ZEN", device_class))
+    if via_backup:
+        _record_attempt(admin, user_id, ip, True, format_attempt_reason("LOGIN_VIA_BACKUP", device_class))
     invalidate_analytics_cache(user_id)
-    session_jwt, csrf_token = issue_session_tokens(profile, auth_method="otp_zen")
+    session_jwt, csrf_token = issue_session_tokens(profile, auth_method="otp_zen", via_backup=via_backup)
 
     acct_type = "sub" if is_sub_account(profile) else "main"
     parent_username = get_parent_username(admin, profile) if acct_type == "sub" else None
@@ -790,6 +806,7 @@ def otp_verify():
                     "parentUsername": parent_username,
                     "switchedFromPrimary": False,
                     "subSlot": None,
+                    "signedInViaBackup": bool(via_backup),
                     "avatarPath": profile.get("avatar_path"),
                     "avatarUpdatedAt": profile.get("avatar_updated_at"),
                     "enrolledWpm": round(enrolled_wpm_val, 1),
@@ -813,6 +830,8 @@ def otp_verify():
             "band_start": band_start_val,
             "band_end": band_end_val,
             "auth_method": "otp_zen",
+            "backup_email": backup_email,
+            "via_backup": via_backup,
         },
     )
     return resp

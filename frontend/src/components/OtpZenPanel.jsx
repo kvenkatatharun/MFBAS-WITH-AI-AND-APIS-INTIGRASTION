@@ -228,7 +228,12 @@ export default function OtpZenPanel({
         saveKnownTier([res.user.username, res.user.email], res.user.tier);
       }
       setUser(res.user);
-      showToast('Welcome back! Signed in via OTP ZEN.', 'success');
+      showToast(
+        res.user?.signedInViaBackup
+          ? 'Welcome back! Signed in with backup email via OTP ZEN.'
+          : 'Welcome back! Signed in via OTP ZEN.',
+        'success'
+      );
 
       setTimeout(() => {
         navigate(redirectTo, { replace: true });
@@ -334,8 +339,8 @@ export default function OtpZenPanel({
             style={{ willChange: reduced ? 'opacity' : 'transform, opacity' }}
           >
             <div className="glass-tile p-3.5 text-xs leading-relaxed text-[#DCD3FA]">
-              Enter your MFBAS email (or username) and password to receive a 5-digit verification
-              code via Gmail.
+              Enter your primary email, backup email, or username and password to receive a 5-digit
+              verification code via Gmail.
             </div>
 
             <div
@@ -349,7 +354,7 @@ export default function OtpZenPanel({
                   htmlFor="otp-identifier"
                   className="mb-1.5 block text-xs font-medium text-[#B9A7E8]"
                 >
-                  Email or Username
+                  Username, Primary or Backup Email
                 </label>
                 <input
                   id="otp-identifier"
@@ -358,7 +363,7 @@ export default function OtpZenPanel({
                   maxLength={120}
                   value={identifier}
                   onChange={(e) => onIdentifierChange(e.target.value)}
-                  placeholder="your-email@gmail.com or username"
+                  placeholder="primary email, backup email, or username"
                   className="w-full rounded-xl border border-white/15 bg-[#07050D]/65 px-3.5 py-2.5 text-sm text-[#F5F3FA] placeholder:text-[#B9A7E8]/40 focus:border-[#B9A7E8]/60 focus:outline-none"
                 />
               </div>

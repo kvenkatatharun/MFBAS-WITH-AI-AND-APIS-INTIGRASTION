@@ -86,6 +86,15 @@ class Config:
     SUB_ACCOUNT_CASCADE_ON_MAIN_DELETE: bool = os.getenv("SUB_ACCOUNT_CASCADE_ON_MAIN_DELETE", "1") == "1"
     ALLOW_MAIN_TO_REMOVE_SUB: bool = os.getenv("ALLOW_MAIN_TO_REMOVE_SUB", "1") == "1"
 
+    # Recovery Email (Backup Access) Settings
+    BACKUP_CODE_LENGTH: int = int(os.getenv("BACKUP_CODE_LENGTH", "5"))
+    BACKUP_CODE_TTL_SECONDS: int = int(os.getenv("BACKUP_CODE_TTL_SECONDS", "600"))
+    BACKUP_MAX_ATTEMPTS: int = int(os.getenv("BACKUP_MAX_ATTEMPTS", "5"))
+    BACKUP_RESEND_COOLDOWN_SECONDS: int = int(os.getenv("BACKUP_RESEND_COOLDOWN_SECONDS", "30"))
+    BACKUP_MAX_RESENDS_PER_15M: int = int(os.getenv("BACKUP_MAX_RESENDS_PER_15M", "3"))
+    BACKUP_MAX_CHANGES_PER_DAY: int = int(os.getenv("BACKUP_MAX_CHANGES_PER_DAY", "5"))
+    BACKUP_ACTIVATION_DELAY_HOURS: int = int(os.getenv("BACKUP_ACTIVATION_DELAY_HOURS", "0"))
+
     # Enrollment & Phrase Settings
     ENROLLMENT_PHRASE: str = "The quick neon fox jumps over the secure dog."
     ENROLL_SAMPLES: int = 3              # Number of enrollment rounds (3 rounds)

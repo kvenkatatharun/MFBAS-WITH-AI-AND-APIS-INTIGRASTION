@@ -85,6 +85,7 @@ def issue_session_tokens(
     user_profile: dict,
     auth_method: str = "keystroke",
     switch_context: dict | None = None,
+    via_backup: bool = False,
 ) -> tuple[str, str]:
     """Creates signed JWT session cookie value + matching CSRF double-submit token."""
     if not Config.JWT_SECRET:
@@ -101,6 +102,7 @@ def issue_session_tokens(
         "role": user_profile["role"],
         "sv": int(user_profile.get("session_version", 1)),
         "am": normalized_method,
+        "via_bak": bool(via_backup),
         "jti": secrets.token_urlsafe(16),
         "csrf": csrf_token,
         "iat": now,
@@ -125,6 +127,7 @@ def _resolve_session(require_csrf: bool = False):
     Also binds g.switch_context cleanly when operating inside a primary-switched sub session.
     """
     g.switch_context = None
+    g.signed_in_via_backup = False
     raw_jwt = request.cookies.get(Config.SESSION_COOKIE_NAME)
     if not raw_jwt:
         return False, None, "", "keystroke", (401, "UNAUTHORIZED", "Authentication required.")
@@ -168,6 +171,7 @@ def _resolve_session(require_csrf: bool = False):
     profile = rows[0]
     raw_am = claims.get("am")
     auth_method = raw_am if raw_am in ("otp_zen", "primary_switch") else "keystroke"
+    g.signed_in_via_backup = bool(claims.get("via_bak"))
     raw_sw = _extract_switch_context(claims)
     # Bind switch return context ONLY when target profile is an actual child sub account of that parent
     if (

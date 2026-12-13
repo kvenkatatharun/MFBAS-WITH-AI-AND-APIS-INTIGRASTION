@@ -22,6 +22,7 @@ from routes.dashboard import dashboard_bp
 from routes.lockdown import lockdown_bp
 from routes.otp import otp_bp
 from routes.profile import profile_bp
+from routes.recovery import recovery_bp
 from services.notify import warm_mail_workers
 from services.supabase_client import classify_supabase_error, warm_supabase_clients
 
@@ -76,6 +77,7 @@ def create_app() -> Flask:
     app.register_blueprint(analytics_bp)
     app.register_blueprint(lockdown_bp)
     app.register_blueprint(accounts_bp)
+    app.register_blueprint(recovery_bp)
 
     @app.after_request
     def apply_security_headers(response):

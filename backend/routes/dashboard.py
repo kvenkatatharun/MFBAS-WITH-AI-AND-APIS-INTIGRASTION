@@ -44,6 +44,7 @@ from services.crypto import encode_pg_bytea, encrypt_template
 from services.device import classify_device, is_keystroke_capable
 from services.lockdown import get_active_lockdown_for_user
 from services.notify import send_account_deleted_email, send_keystroke_reset_email
+from services.recovery import get_active_backup_email, get_recovery_row, serialize_recovery_state
 from services.supabase_client import (
     classify_supabase_error,
     get_admin_client,
@@ -101,9 +102,15 @@ def summary():
         fut_acc = _SUMMARY_POOL.submit(
             lambda: list_sub_accounts_summary(_worker_admin(), user, include_items=False)
         )
+        fut_rec = (
+            _SUMMARY_POOL.submit(lambda: get_recovery_row(_worker_admin(), user["id"]))
+            if not is_sub_account(user)
+            else None
+        )
         tpl_res = fut_tpl.result()
         attempts_res = fut_att.result()
         accounts_summary = fut_acc.result()
+        recovery_summary = serialize_recovery_state(fut_rec.result()) if fut_rec is not None else None
     except Exception as exc:
         status, code, msg = classify_supabase_error(
             exc, default_code="DATABASE_ERROR", default_message="Unable to load dashboard summary."
@@ -151,10 +158,12 @@ def summary():
                     "parentUsername": accounts_summary["parentUsername"],
                     "switchedFromPrimary": bool(switch_ctx) and acct_type == "sub",
                     "subSlot": int(switch_ctx["slot"]) if switch_ctx and acct_type == "sub" and switch_ctx.get("slot") else None,
+                    "signedInViaBackup": bool(getattr(g, "signed_in_via_backup", False)) and acct_type == "main",
                     "last_login_at": user["last_login_at"],
                     "created_at": user["created_at"],
                 },
                 "accountsSummary": accounts_summary,
+                "recovery": recovery_summary,
                 "enrolledWpm": float(tpl.get("enrolled_wpm", 0)),
                 "templateUpdatedAt": tpl.get("updated_at"),
                 "recentAttempts": attempts_res.data or [],
@@ -162,6 +171,7 @@ def summary():
                     "encryption": "AES-256-GCM",
                     "sessionMode": "httpOnly JWT + CSRF",
                     "authMethod": getattr(g, "auth_method", "keystroke"),
+                    "signedInViaBackup": bool(getattr(g, "signed_in_via_backup", False)) and acct_type == "main",
                     "tierLocked": bool(user.get("tier_locked", True)),
                     "mfaThreshold": Config.KEYSTROKE_MATCH_THRESHOLD,
                 },
@@ -245,8 +255,18 @@ def reset_keystroke():
             wpm=sample_item["wpm"],
         )
 
-    # Non-blocking background keystroke reset confirmation
-    send_keystroke_reset_email(user, {"ip": request.remote_addr or "", "tier": new_tier, "enrolled_wpm": round(enrolled_wpm, 1), "band_start": enroll_res["band_start"], "band_end": enroll_res["band_end"]})
+    # Non-blocking background keystroke reset confirmation (primary + verified backup)
+    send_keystroke_reset_email(
+        user,
+        {
+            "ip": request.remote_addr or "",
+            "tier": new_tier,
+            "enrolled_wpm": round(enrolled_wpm, 1),
+            "band_start": enroll_res["band_start"],
+            "band_end": enroll_res["band_end"],
+            "backup_email": get_active_backup_email(admin, user["id"]),
+        },
+    )
 
     return (
         jsonify(
@@ -347,6 +367,7 @@ def delete_account():
 
     cleanup_steps = (
         ("lockdowns", lambda: admin.table("lockdowns").delete().eq("user_id", user_id).execute()),
+        ("account_recovery", lambda: admin.table("account_recovery").delete().eq("user_id", user_id).execute()),
         ("keystroke_templates", lambda: admin.table("keystroke_templates").delete().eq("user_id", user_id).execute()),
         ("keystroke_sessions", lambda: admin.table("keystroke_sessions").delete().eq("user_id", user_id).execute()),
         ("otp_codes", lambda: admin.table("otp_codes").delete().eq("user_id", user_id).execute()),
